@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Mob",
-  "version": "1.6.10",
+  "version": "1.6.11",
   "description": "Track aggregate browser activity and enforce Mob focus limits.",
   "minimum_chrome_version": "120",
   "permissions": [
@@ -30,6 +30,7 @@
     {
       "matches": [
         "https://usemob.netlify.app/*",
+        "https://mckindobsidian-oss.github.io/*",
         "http://localhost/*",
         "http://127.0.0.1/*"
       ],

@@ -1,9 +1,9 @@
 if(typeof importScripts === "function")importScripts("usage-rules.js");
 const RuleEngine=globalThis.MobUsageRules;
-const sites = new Set(["https://usemob.netlify.app", "http://localhost:4173", "http://127.0.0.1:4173"]);
+const sites = new Set(["https://usemob.netlify.app", "https://mckindobsidian-oss.github.io", "http://localhost:4173", "http://127.0.0.1:4173"]);
 const API = "https://xrvqyraafmwpfenysmfo.supabase.co";
 const YOUTUBE = "*://*.youtube.com/*";
-const connectionKeys = ["connection", "cloud", "browserUsage", "focusPolicy", "browserSyncAt", "usage", "siteOther", "ruleOther", "ruleSessions"];
+const connectionKeys = ["connection", "cloud", "browserUsage", "focusPolicy", "browserSyncAt", "usage", "siteOther", "ruleOther", "ruleSessions", "snoozedUntil"];
 const ruleIds = [1, 2];
 const defaults = { blockShorts: false, limit: 0 };
 let work = Promise.resolve();
@@ -54,7 +54,8 @@ async function apply() {
   if (status.granted && status.blockShorts) rules.push(newRule(1, "^https?://([a-z0-9-]+\\.)*youtube\\.com/(shorts|feed/shorts)([/?#]|$)"));
   if (status.granted && status.over) rules.push(newRule(2, "^https?://([a-z0-9-]+\\.)*youtube\\.com/"));
   await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: ruleIds, addRules: rules });
-  const { focusPolicy } = await chrome.storage.local.get("focusPolicy");
+  const { focusPolicy, snoozedUntil = 0 } = await chrome.storage.local.get(["focusPolicy", "snoozedUntil"]);
+  const snoozed = Number(snoozedUntil) > Date.now();
   const {browserUsage,siteOther={}}=await chrome.storage.local.get(["browserUsage","siteOther"]);
   const daily={};
   for(const row of Object.values(browserUsage?.rows || {})) if(row.hour.slice(0,10)===dateKey()) daily[row.label]=(daily[row.label]||0)+row.seconds;
@@ -64,11 +65,11 @@ async function apply() {
   const {ruleOther={},ruleSessions={}}=await chrome.storage.local.get(["ruleOther","ruleSessions"]);
   const allDaily=ruleOther.day===dateKey()?{...ruleOther.values}:{};
   for(const [label,seconds] of Object.entries(daily))allDaily['website:'+label]=(allDaily['website:'+label]||0)+seconds;
-  const ruleDomains=RuleEngine?RuleEngine.clean(focusPolicy?.rules).filter(rule=>RuleEngine.blocked(rule,{daily:allDaily,session:ruleSessions[rule.id]&&Date.now()-ruleSessions[rule.id].at<=60000?ruleSessions[rule.id].seconds:0,focusUntil:focusPolicy?.until})).flatMap(rule=>rule.items.filter(i=>i.kind==='website').map(i=>i.label)):[];
-  const exceeded=Object.entries(focusPolicy?.siteLimits || {}).filter(([domain,minutes])=>validDomain.test(domain) && Number(minutes)>0 && domainSeconds(domain)>=minutes*60).map(([domain])=>domain);
+  const ruleDomains=snoozed||!RuleEngine?[]:RuleEngine.clean(focusPolicy?.rules).filter(rule=>RuleEngine.blocked(rule,{daily:allDaily,session:ruleSessions[rule.id]&&Date.now()-ruleSessions[rule.id].at<=60000?ruleSessions[rule.id].seconds:0,focusUntil:focusPolicy?.until})).flatMap(rule=>rule.items.filter(i=>i.kind==='website').map(i=>i.label));
+  const exceeded=snoozed?[]:Object.entries(focusPolicy?.siteLimits || {}).filter(([domain,minutes])=>validDomain.test(domain) && Number(minutes)>0 && domainSeconds(domain)>=minutes*60).map(([domain])=>domain);
   exceeded.push(...ruleDomains);
   await chrome.declarativeNetRequest.updateDynamicRules({removeRuleIds:[101],addRules:exceeded.length ? [{id:101,priority:101,action:{type:"block"},condition:{requestDomains:[...new Set(exceeded)],excludedRequestDomains:[...sites].map(site=>new URL(site).hostname),resourceTypes:["main_frame"]}}] : []});
-  const domains = focusPolicy?.until > Date.now() ? focusPolicy.sites : [];
+  const domains = !snoozed && focusPolicy?.until > Date.now() ? focusPolicy.sites : [];
   await chrome.declarativeNetRequest.updateSessionRules({
     removeRuleIds: [100],
     addRules: domains.length ? [{
@@ -79,6 +80,8 @@ async function apply() {
   });
   await chrome.alarms.clear("mob-focus-end");
   if (domains.length) await chrome.alarms.create("mob-focus-end", { when: focusPolicy.until });
+  await chrome.alarms.clear("mob-snooze-end");
+  if (snoozed && chrome.alarms.create) await chrome.alarms.create("mob-snooze-end", { when: Number(snoozedUntil) });
   if (chrome.tabs.query && chrome.tabs.update) {
     const [tab]=await chrome.tabs.query({active:true,lastFocusedWindow:true});
     if(tab && !tab.incognito && (await chrome.windows.get(tab.windowId)).focused) {
@@ -264,7 +267,7 @@ chrome.idle.onStateChanged.addListener(() => void enqueue(() => sampleBrowser(tr
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === "mob-midnight") schedule();
   if (alarm.name === "mob-activity") void enqueue(async() => {await sampleBrowser();await apply();});
-  else if (alarm.name === "mob-focus-end") void enqueue(apply);
+  else if (alarm.name === "mob-focus-end" || alarm.name === "mob-snooze-end") void enqueue(apply);
   else void pullPolicy();
 });
 
@@ -272,6 +275,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   const origin = new URL(sender.url || chrome.runtime.getURL("/")).origin;
   const fromMob = sites.has(origin);
   const fromPopup = sender.url === chrome.runtime.getURL("popup.html");
+  const fromBlocked = sender.url === chrome.runtime.getURL("blocked.html");
   const fromYouTube = /^https?:\/\/([a-z0-9-]+\.)*youtube\.com$/.test(origin);
   const handle = async () => {
     if (fromMob && message.type === "status") {
@@ -324,6 +328,13 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (fromPopup && message.type === "save") {
       await chrome.storage.local.set({ local: { blockShorts: message.blockShorts === true, limit: Math.max(0, Math.min(1440, Math.trunc(Number(message.limit) || 0))) } });
       return apply();
+    }
+    if ((fromPopup || fromBlocked) && message.type === "snooze") {
+      const minutes = Math.max(1, Math.min(15, Math.trunc(Number(message.minutes) || 5)));
+      const snoozedUntil = Date.now() + minutes * 60_000;
+      await chrome.storage.local.set({ snoozedUntil });
+      await apply();
+      return { ok: true, snoozedUntil };
     }
     if ((fromPopup || fromYouTube) && message.type === "status") return state();
     if (fromYouTube && message.type === "activity" && sender.tab?.active && !sender.tab.incognito) {

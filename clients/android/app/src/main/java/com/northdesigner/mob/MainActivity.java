@@ -66,7 +66,8 @@ public final class MainActivity extends Activity {
         web.getSettings().setDomStorageEnabled(true);
         web.getSettings().setAllowFileAccess(false);
         web.getSettings().setAllowContentAccess(true);
-        web.getSettings().setMediaPlaybackRequiresUserGesture(true);
+        // Mob's bundled scenery is muted and may start when the Focus screen opens.
+        web.getSettings().setMediaPlaybackRequiresUserGesture(false);
         WebViewAssetLoader assets = new WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this)).build();
         web.setWebViewClient(new WebViewClient() {
@@ -76,7 +77,11 @@ public final class MainActivity extends Activity {
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
                 if (!request.isForMainFrame()) return false;
-                if (HOME.startsWith(uri.getScheme() + "://" + uri.getHost() + "/") && "/assets/index.html".equals(uri.getPath())) return false;
+                String base = uri.getScheme() + "://" + uri.getHost() + "/";
+                String path = uri.getPath();
+                if (HOME.startsWith(base) && Arrays.asList("/assets/index.html", "/assets/privacy.html", "/assets/terms.html", "/assets/metiq-credits.html").contains(path)) {
+                    return false;
+                }
                 if ("https".equals(uri.getScheme())) open(uri);
                 return true;
             }

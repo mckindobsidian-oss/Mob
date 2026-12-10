@@ -7,11 +7,23 @@ const ranges = {
   "7-days": { label: "Last 7 days", days: 7, offset: 0 },
   "30-days": { label: "Last 30 days", days: 30, offset: 0 }
 };
-function rangeWindow(key, now = Date.now()) {
+function rangeWindow(key, now = Date.now(), tz = "utc") {
   const range = ranges[key];
+  if (tz === "local") {
+    const localMidnight = new Date(now);
+    localMidnight.setHours(0, 0, 0, 0);
+    const startDate = new Date(localMidnight);
+    startDate.setDate(startDate.getDate() - (range.offset ? 1 : range.days - 1));
+    const endDate = new Date(localMidnight);
+    endDate.setDate(endDate.getDate() + (range.offset ? 0 : 1));
+    const y = localMidnight.getFullYear();
+    const m = String(localMidnight.getMonth() + 1).padStart(2, "0");
+    const d = String(localMidnight.getDate()).padStart(2, "0");
+    return { ...range, key, day: `${y}-${m}-${d}`, start: startDate.getTime(), end: endDate.getTime(), tz };
+  }
   const midnight = Math.floor(now / dayMs) * dayMs;
   const end = midnight + (1 - range.offset) * dayMs;
-  return { ...range, key, day: new Date(midnight).toISOString().slice(0, 10), start: end - range.days * dayMs, end };
+  return { ...range, key, day: new Date(midnight).toISOString().slice(0, 10), start: end - range.days * dayMs, end, tz: "utc" };
 }
 const empty = () => ({ epoch: 0, hidden: [], hours: [], items: [], devices: 0, visits: 0 });
 const colors = { web: "#bd9df4", mobile: "#9be4ee", website: "#a1bafb", desktop: "#68dcb6", app: "#68dcb6" };
@@ -27,27 +39,30 @@ const keyOf = (source, label) => source + ":" + label;
 export function createFlow({ read, save, device, source, enabled, active, native = false, uploads = true, privacy, onEpoch = () => {} }) {
   let owner = "guest", api, data = empty(), last = Date.now(), previous = {}, busy = false, revision = 0, syncError="";
   let selectedRange = "today";
+  let timeZoneMode = read("flow-tz", "utc") === "local" ? "local" : "utc";
   const reports = new Map();
   const storage = () => "activity:" + owner;
   const ownDevice = () => !native && companion ? companion.device : device;
   const reportFor = range => {
-    const snapshot = reports.get(range.key);
-    return snapshot?.day === range.day && snapshot.ownDevice === ownDevice() ? snapshot : null;
+    const tz = range.tz || "utc";
+    const snapshot = reports.get(range.key + ":" + tz);
+    return snapshot?.day === range.day && snapshot.ownDevice === ownDevice() && (snapshot.tz || "utc") === tz ? snapshot : null;
   };
-  const rememberReport = (snapshot, requestedDevice) => {
+  const rememberReport = (snapshot, requestedDevice, requestedTz = "utc") => {
     if (data.epoch !== snapshot.epoch) reports.clear();
-    data = { ...snapshot, ownDevice: requestedDevice, syncedAt: Date.now() };
-    reports.set(data.range, data);
+    data = { ...snapshot, ownDevice: requestedDevice, tz: requestedTz, syncedAt: Date.now() };
+    reports.set(data.range + ":" + requestedTz, data);
     save("activity-view:" + owner, data);
   };
   const draw = () => {
     const root = document.querySelector("#flow-dashboard");
     if (!root) return;
 
-    const range = rangeWindow(selectedRange);
+    const range = rangeWindow(selectedRange, Date.now(), timeZoneMode);
     const report = api ? reportFor(range) : null;
     const view = api ? combinedSnapshot(report, range) : localSnapshot(range);
     view.listFilter = read("flow-list-filter", "all");
+    view.timeZoneMode = timeZoneMode;
     renderFlow(root, view, Boolean(api), range, Boolean(api && !report));
     if (api && !report) void sync();
     const status = root.querySelector("#flow-sync-status");
@@ -92,7 +107,7 @@ export function createFlow({ read, save, device, source, enabled, active, native
     const catalog=new Map(),daily={};
     const key=(kind,label)=>(kind==='website'?'website':'app')+':'+label.toLowerCase();
     for(const row of [...(data.catalog || []), ...(data.items || [])]){if(row[0]==='mobile'||row[0]==='web')continue;catalog.set(key(row[0],row[1]),{kind:row[0]==='website'?'website':'app',label:row[1]});}
-    for(const [kind,label,seconds] of (data.day===new Date().toISOString().slice(0,10)?data.totals||[]:[]))daily[key(kind,label)]=(daily[key(kind,label)]||0)+seconds;
+    for(const [kind,label,seconds] of ((data.utcDay || data.day)===new Date().toISOString().slice(0,10)?data.totals||[]:[]))daily[key(kind,label)]=(daily[key(kind,label)]||0)+seconds;
     const baseline=new Map((data.own||[]).map(([stamp,kind,label,seconds])=>[stamp+'/'+kind+':'+label,seconds]));
     for(const row of pendingRows()){
       catalog.set(key(row.source,row.label),{kind:row.source==='website'?'website':'app',label:row.label});
@@ -216,10 +231,12 @@ export function createFlow({ read, save, device, source, enabled, active, native
       }
       if (revision !== seq) return;
       const requestedDevice = ownDevice();
-      const snapshot = await client.flowSnapshot(requestedDevice, requestedRange);
+      const requestedTz = timeZoneMode;
+      const tzOffset = requestedTz === "local" ? -new Date().getTimezoneOffset() : null;
+      const snapshot = await client.flowSnapshot(requestedDevice, requestedRange, tzOffset);
       if (revision !== seq) return;
       if (!snapshot || snapshot.epoch < local.epoch) return;
-      rememberReport(snapshot, requestedDevice);
+      rememberReport(snapshot, requestedDevice, requestedTz);
       syncError = "";
       setEpoch(data.epoch);
       draw();
@@ -241,7 +258,7 @@ export function createFlow({ read, save, device, source, enabled, active, native
       selectedRange = "today";
       lastPrune = 0;
       data = read("activity-view:" + owner, empty());
-      if (Object.hasOwn(ranges, data.range)) reports.set(data.range, data);
+      if (Object.hasOwn(ranges, data.range)) reports.set(data.range + ":" + (data.tz || "utc"), data);
       previous = {};
       last = Date.now();
       void sync(Boolean(api && !reportFor(rangeWindow(selectedRange))));
@@ -264,6 +281,22 @@ export function createFlow({ read, save, device, source, enabled, active, native
     },
     epoch: () => local.epoch,
     count, sync, draw,
+    toggleTimeZone() {
+      timeZoneMode = timeZoneMode === "local" ? "utc" : "local";
+      save("flow-tz", timeZoneMode);
+      const cached = reportFor(rangeWindow(selectedRange, Date.now(), timeZoneMode));
+      if (api && (!cached || Date.now() - cached.syncedAt >= period)) {
+        if (busy) pendingSnapshot = true;
+        else void sync(true);
+      }
+      draw();
+    },
+    exportData() {
+      const range = rangeWindow(selectedRange, Date.now(), timeZoneMode);
+      const report = api ? reportFor(range) : null;
+      const view = api ? combinedSnapshot(report, range) : localSnapshot(range);
+      return { items: view.items || [], localRows: Object.values(local.rows || {}) };
+    },
     desktopTime(start, end) {
       return Object.values(local.rows).reduce((sum, row) => {
         if (row.source !== "app" && row.source !== "desktop") return sum;
@@ -275,7 +308,7 @@ export function createFlow({ read, save, device, source, enabled, active, native
     setRange(key) {
       if (!Object.hasOwn(ranges, key) || key === selectedRange) return;
       selectedRange = key;
-      const cached = reportFor(rangeWindow(key));
+      const cached = reportFor(rangeWindow(key, Date.now(), timeZoneMode));
       if (api && (!cached || Date.now() - cached.syncedAt >= period)) {
         if (busy) pendingSnapshot = true;
         else void sync(true);
@@ -319,7 +352,7 @@ export function createFlow({ read, save, device, source, enabled, active, native
   };
 }
 
-function usageChart(hours, range) {
+function usageChart(hours, range, timeZoneMode = "utc") {
   const step = range.days === 1 ? hourMs : dayMs;
   const slots = range.days === 1 ? 24 : range.days;
   const bins = new Map();
@@ -333,9 +366,12 @@ function usageChart(hours, range) {
   const x = index => 58 + index * 449 / (slots - 1);
   const y = value => 154 - value / max * 135;
   const ticks = range.days === 1 ? [0, 6, 12, 18] : range.days === 7 ? [0, 2, 4, 6] : [0, 7, 14, 21, 29];
-  const formatter = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+  const tzOpt = timeZoneMode === "local" ? {} : { timeZone: "UTC" };
+  const formatter = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", ...tzOpt });
+  const hourFormatter = new Intl.DateTimeFormat(undefined, { hour: "numeric", ...tzOpt });
   const axis = ticks.map((index, i) => {
-    const label = range.days === 1 ? ["12 AM", "6 AM", "12 PM", "6 PM"][i] : formatter.format(range.start + index * step);
+    const stamp = range.start + index * step;
+    const label = range.days === 1 ? (timeZoneMode === "local" ? hourFormatter.format(stamp) : ["12 AM", "6 AM", "12 PM", "6 PM"][i]) : formatter.format(stamp);
     const anchor = index === 0 ? "start" : index === slots - 1 ? "end" : "middle";
     return '<text x="' + x(index) + '" y="174" text-anchor="' + anchor + '">' + html(label) + '</text>';
   }).join("");
@@ -345,7 +381,7 @@ function usageChart(hours, range) {
     const dots = values.map((value, index) => {
       if (!value) return "";
       const stamp = range.start + index * step;
-      const label = step === hourMs ? new Date(stamp).toLocaleTimeString(undefined, {hour:"numeric",minute:"2-digit",timeZone:"UTC"}) : formatter.format(stamp);
+      const label = step === hourMs ? new Date(stamp).toLocaleTimeString(undefined, {hour:"numeric",minute:"2-digit",...tzOpt}) : formatter.format(stamp);
       return `<circle cx="${x(index)}" cy="${y(value)}" r="4" fill="${color}"><title>${html(label + " · " + (names[source] || source) + " · " + duration(value))}</title></circle>`;
     }).join("");
     return '<polyline points="' + points.join(" ") + '" fill="none" stroke="' + color + '" stroke-width="2.5" vector-effect="non-scaling-stroke"/>' + dots;
@@ -375,7 +411,8 @@ function chartCard(title, items) {
 
 function renderFlow(root, data, signedIn, range, waiting) {
   if (!root) return;
-  const snapshot = JSON.stringify([data.hours, data.items, data.hidden, data.devices, data.visits, data.listFilter, signedIn, range.key, range.day, waiting]);
+  const tzMode = data.timeZoneMode || "utc";
+  const snapshot = JSON.stringify([data.hours, data.items, data.hidden, data.devices, data.visits, data.listFilter, signedIn, range.key, range.day, waiting, tzMode]);
   if (root.dataset.snapshot === snapshot) return;
   root.dataset.snapshot = snapshot;
   const total = data.hours.reduce((sum, row) => sum + row[2], 0);
@@ -402,7 +439,7 @@ function renderFlow(root, data, signedIn, range, waiting) {
       ["Daily average", duration(total / range.days)], ["Devices", data.devices]].map(([label,value]) =>
       '<div class="card"><div class="tally">' + label + '</div><div class="stat-value">' + value + '</div></div>').join("")
     + '</section><section class="card flow-chart-card"><div class="flow-chart-heading"><h2>Usage time · ' + range.label
-    + '</h2><span class="small-text muted">UTC</span></div>' + usageChart(data.hours, range)
+    + '</h2><button type="button" class="text-action" data-action="flow-tz" title="Toggle chart timezone">' + (tzMode === "local" ? "Local time" : "UTC") + '</button></div>' + usageChart(data.hours, range, tzMode)
     + '</section><div class="usage-grid"><section class="card"><h2>' + (signedIn ? "All devices" : "This device") + '</h2><label class="field">Usage list<select id="flow-list-filter">'
     + [["all","All usage"],["apps","Apps"],["websites","Websites"]].map(([value,label])=>'<option value="'+value+'" '+(data.listFilter===value ? "selected" : "")+'>'+label+'</option>').join("")
     + '</select></label><ul class="usage-list">' + (rows || '<li class="muted">' + (waiting ? 'No synced usage available for this period yet.' : 'No visible usage in this period.') + '</li>')

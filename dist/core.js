@@ -3,7 +3,7 @@ export const defaults = {
   autoBreak: false, autoFocus: false, sound: true, notifications: false,
   theme: "plain", photo: "", username: "", focusGoal: 2, onboarded: false,
   usageRules: [], flowTracking: false, blockShorts: false, dailyLimit: 0, blockedSites: [], hideUsage: false, hideList: false,
-  focusAudio: {preset:"brown",volume:0.2}, shareScore: false, motion: true, spotify: ""
+  focusAudio: { preset: "rain", volume: .5, minutes: 0 }, shareScore: false, motion: true, spotify: "", restDays: []
 };
 
 export const timerLabels = { focus: "Focus", short: "Short break", long: "Long break" };
@@ -66,18 +66,95 @@ export function activityFor(tasks, sessions) {
   return days;
 }
 
-export function streakFor(days, today = dayKey()) {
-  const sorted = [...days.keys()].filter(key => key <= today).sort();
+export function wrappedFor(tasks, sessions, year) {
+  const prefix = `${year}-`;
+  const focus = sessions.filter(session => session.day.startsWith(prefix));
+  const months = Array(12).fill(0);
+  const daily = new Map();
+  for (const { day, minutes } of focus) {
+    months[Number(day.slice(5, 7)) - 1] += minutes;
+    daily.set(day, (daily.get(day) || 0) + minutes);
+  }
+  let longest = 0;
+  let streak = 0;
+  let previous;
+  for (const day of [...daily.keys()].sort()) {
+    streak = previous && offsetDay(previous, 1) === day ? streak + 1 : 1;
+    longest = Math.max(longest, streak);
+    previous = day;
+  }
+  return {
+    minutes: months.reduce((sum, value) => sum + value, 0),
+    sessions: focus.length,
+    tasks: tasks.filter(task => task.completedDay?.startsWith(prefix)).length,
+    days: daily.size,
+    longest,
+    months,
+    topDay: [...daily].sort(([a, x], [b, y]) => y - x || a.localeCompare(b))[0]
+  };
+}
+
+export function earnedFreezes(bestStreak) {
+  return Math.max(0, Math.floor((Number(bestStreak) || 0) / 7));
+}
+
+export function streakFor(days, today = dayKey(), { restDays = [], freezes = 0 } = {}) {
+  const active = [...days.keys()].filter(key => key <= today).sort();
+  const restSet = new Set(Array.isArray(restDays) ? restDays.filter(n => Number.isInteger(n) && n >= 0 && n < 7) : []);
+  const maxFreezes = Math.max(0, Math.trunc(Number(freezes) || 0));
+  if (!restSet.size && !maxFreezes) {
+    let best = 0;
+    let run = 0;
+    let previous = "";
+    for (const key of active) {
+      run = previous && offsetDay(previous, 1) === key ? run + 1 : 1;
+      best = Math.max(best, run);
+      previous = key;
+    }
+    const current = previous === today || previous === offsetDay(today, -1) ? run : 0;
+    return { current, best };
+  }
+  const activeSet = new Set(active);
+  if (!activeSet.size) return { current: 0, best: 0, freezesUsed: 0 };
+  const first = active[0];
   let best = 0;
   let run = 0;
-  let previous = "";
-  for (const key of sorted) {
-    run = previous && offsetDay(previous, 1) === key ? run + 1 : 1;
-    best = Math.max(best, run);
-    previous = key;
+  let remainingFreezes = maxFreezes;
+  for (let cursor = first; cursor <= today; cursor = offsetDay(cursor, 1)) {
+    if (activeSet.has(cursor)) {
+      run += 1;
+      best = Math.max(best, run);
+      continue;
+    }
+    const weekday = dayDate(cursor).getDay();
+    if (restSet.has(weekday)) continue;
+    if (cursor === today) continue;
+    if (remainingFreezes > 0) {
+      remainingFreezes -= 1;
+      continue;
+    }
+    run = 0;
+    remainingFreezes = maxFreezes;
   }
-  const current = previous === today || previous === offsetDay(today, -1) ? run : 0;
-  return { current, best };
+  // Check current streak backwards from today (allowing today to still be in progress, rest days, or available freezes)
+  let current = 0;
+  let freezesLeft = maxFreezes;
+  let freezesUsed = 0;
+  for (let cursor = today; cursor >= first; cursor = offsetDay(cursor, -1)) {
+    if (activeSet.has(cursor)) {
+      current += 1;
+      continue;
+    }
+    const weekday = dayDate(cursor).getDay();
+    if (restSet.has(weekday) || cursor === today) continue;
+    if (freezesLeft > 0) {
+      freezesLeft -= 1;
+      freezesUsed += 1;
+      continue;
+    }
+    break;
+  }
+  return { current, best, freezesUsed };
 }
 
 export function spotifySource(input) {

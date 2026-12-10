@@ -8,6 +8,7 @@ try {
  const context=await browser.newContext({viewport:{width:1280,height:900}});
  await context.route('**/*',route=>new URL(route.request().url()).hostname==='127.0.0.1'?route.continue():route.abort());
  await context.addInitScript(()=>{
+  if (window !== window.top || location.hostname !== '127.0.0.1') return;
   localStorage.setItem('mob:supabase','{}');
   if(!localStorage.getItem('mob:guest'))localStorage.setItem('mob:guest',JSON.stringify({settings:{onboarded:true},tasks:[{id:'fixture',title:'Write a chapter',createdAt:Date.now(),completedDay:'',date:'',project:'',priority:'medium'}],sessions:[]}));
  });
@@ -15,12 +16,15 @@ try {
  await page.goto('http://127.0.0.1:4173/#tasks');
  await page.locator('[data-action="task-new"]').first().click();
  await page.getByRole('button',{name:'Due date',exact:true}).click();
- await page.getByRole('button',{name:'Next month',exact:true}).click();
+ await page.getByRole('dialog',{name:'Choose date'}).getByRole('button',{name:'Next month',exact:true}).click();
  await page.getByRole('dialog',{name:'Choose date'}).getByRole('button',{name:/^\d{4}-\d\d-15$/}).click();
- assert.match(await page.locator('input[name="date"]').inputValue(),/15$/);
+ const due = await page.locator('input[name="date"]').inputValue();
+ assert.match(due,/15$/);
  await page.getByRole('button',{name:'Reminder time',exact:true}).click();
- await page.getByRole('spinbutton',{name:'Hour',exact:true}).fill('14');
- await page.getByRole('spinbutton',{name:'Minute',exact:true}).fill('35');
+ const clock = page.getByRole('dialog', { name: 'Choose reminder time' });
+ await clock.getByRole('button',{name:'2 hours',exact:true}).click();
+ await clock.getByRole('button',{name:'35 minutes',exact:true}).click();
+ await clock.getByRole('button',{name:'PM',exact:true}).click();
  await page.getByRole('button',{name:'Set time',exact:true}).click();
  assert.equal(await page.locator('input[name="time"]').inputValue(),'14:35');
  for(const theme of ['plain','daylight','ocean','forest','photo']) {
@@ -30,44 +34,93 @@ try {
   await page.screenshot({path:'.mob-build/audio-results/calendar-'+theme+'.png'});
   await page.keyboard.press('Escape');
  }
- await page.getByRole('button',{name:'Close',exact:true}).click();
+ await page.locator('#task-form input[name="title"]').fill('Complete across dates');
+ await page.getByRole('button',{name:'Save task',exact:true}).click();
+ const today = await page.evaluate(() => {
+  const date = new Date();
+  return [date.getFullYear(), String(date.getMonth()+1).padStart(2,'0'), String(date.getDate()).padStart(2,'0')].join('-');
+ });
+ await page.locator('[data-action="month-next"]').click();
+ await page.locator(`.calendar-day[data-id="${due}"]`).click();
+ await page.getByRole('button',{name:'Complete Complete across dates',exact:true}).click();
+ await page.getByRole('button',{name:'Today',exact:true}).click();
+ assert.equal(await page.getByRole('button',{name:'Reopen Complete across dates',exact:true}).count(),1);
+ assert.equal(await page.locator('.calendar-day.selected').getAttribute('data-id'),today);
+ await page.reload();
+ await page.getByRole('button',{name:'Reopen Complete across dates',exact:true}).waitFor();
+ assert.equal(await page.locator('.calendar-jump').count(),0);
  console.log('Themed date and time pickers passed for five themes.');
  await page.goto('http://127.0.0.1:4173/#focus');
  await page.getByRole('button',{name:'Task for this session',exact:true}).click();
  await page.getByRole('listbox',{name:'Task for this session',exact:true}).getByRole('option',{name:'Write a chapter',exact:true}).click();
  assert.equal(await page.locator('#focus-task').inputValue(),'fixture');
- await page.locator('[data-action="sound-preset"][data-id="binaural-10"]').click();
- await page.getByRole('button',{name:'Play sound',exact:true}).click();
- await page.getByRole('button',{name:'Pause sound',exact:true}).waitFor({timeout:5000}).catch(async error=>{console.log('Playback diagnostic:',await page.locator('#toast').innerText(),await page.locator('#sound-status').innerText(),errors);throw error;});
- await page.getByRole('button',{name:'Pause sound',exact:true}).click();
+ await page.getByRole('button',{name:'Play focus sound',exact:true}).click();
+ await page.getByRole('button',{name:'Pause focus sound',exact:true}).waitFor({timeout:12000});
+ await page.getByRole('button',{name:'Pause focus sound',exact:true}).click();
  console.log('Focus task selection and actual audio Play/Pause passed.');
- await page.locator('#focus-volume').evaluate(n=>{n.value='15';n.dispatchEvent(new Event('input',{bubbles:true}));n.dispatchEvent(new Event('change',{bubbles:true}));});
+ assert.equal(await page.locator('#spotify-player iframe').getAttribute('height'),'352');
+ const spotify = await page.locator('#spotify-player iframe').elementHandle();
+ await page.getByRole('button',{name:'Theater',exact:true}).click();
+ assert.equal(await page.getByRole('button',{name:'Expand Spotify player'}).count(),1);
+ await page.getByRole('button',{name:'Expand Spotify player'}).click();
+ assert.equal(await page.locator('#spotify-player iframe').getAttribute('height'),'152');
+ assert.equal(await spotify.evaluate(element => element === document.querySelector('#spotify-player iframe')),true);
+ assert.equal(await page.evaluate(() => {
+  const timer = document.querySelector('.focus-stage').getBoundingClientRect();
+  const music = document.querySelector('.music-card').getBoundingClientRect();
+  return music.top >= timer.bottom - 1;
+ }),true,'Spotify overlaps the fullscreen timer');
+ await page.getByRole('button',{name:'Exit theater',exact:true}).click();
+ await page.getByRole('button',{name:'Start',exact:true}).click();
+ await page.getByRole('button',{name:'Pause',exact:true}).click();
+ await page.locator('#garden-scene[data-phase="withered"]').waitFor({timeout:8500});
+ assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('mob:guest')).wilts.length),1);
+ await page.getByRole('button',{name:'Resume',exact:true}).click();
+ assert.equal(await page.locator('#garden-scene[data-phase="withered"]').count(),0);
+ await page.getByRole('button',{name:'Pause video',exact:true}).click();
+ assert.match(await page.locator('#focus-stage video').getAttribute('poster'), /focus-shore\.jpg/);
+ await page.goto('http://127.0.0.1:4173/#settings');
+ await page.getByRole('button',{name:'Focus sounds',exact:true}).click();
+ const sound = page.locator('#sound-form');
+ await sound.getByRole('button',{name:'Sound',exact:true}).click();
+ await sound.getByRole('option',{name:'After the rain'}).click();
+ await sound.getByRole('button',{name:'Duration',exact:true}).click();
+ await sound.getByRole('option',{name:'1 hour'}).click();
+ await sound.locator('[name="volume"]').fill('15');
+ assert.equal(await sound.locator('output').innerText(),'15%');
+ await sound.getByRole('button',{name:'Save sound preferences'}).click();
  const preferences=await page.evaluate(()=>JSON.parse(localStorage.getItem('mob:guest')).settings.focusAudio);
- assert.equal(preferences.preset,'binaural-10');assert.equal(preferences.volume,0.15);
+ assert.deepEqual(preferences,{preset:'drips',minutes:60,volume:0.15});
+ await page.goto('http://127.0.0.1:4173/#focus');
+ await page.getByRole('button',{name:'Play focus sound',exact:true}).click();
+ await page.getByRole('button',{name:'Pause focus sound',exact:true}).click();
  for(const width of [1280,390,360]){
   await page.setViewportSize({width,height:900});
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false);
   await page.screenshot({path:'.mob-build/audio-results/focus-'+width+'.png',fullPage:true});
  }
- const audio=await page.evaluate(async()=>{
-  const {createFocusAudio,soundPresets}=await import('./focus-audio.js');const results=[];
-  for(const [id] of soundPresets){
-   const engine=createFocusAudio(class {constructor(){const ctx=new OfflineAudioContext(2,48000,48000);ctx.resume=async()=>{};return ctx;}});
-   await engine.play(id,0.2);const output=await engine.context.startRendering();
-   const left=output.getChannelData(0),right=output.getChannelData(1);
-   const energy=left.reduce((s,v)=>s+v*v,0);
-   const magnitude=(data,hz)=>{let re=0,im=0;for(let i=0;i<data.length;i++){re+=data[i]*Math.cos(2*Math.PI*hz*i/48000);im+=data[i]*Math.sin(2*Math.PI*hz*i/48000);}return Math.hypot(re,im);};
-   results.push({id,energy,left200:magnitude(left,200),right200:magnitude(right,200),rightBeat:magnitude(right,id==='binaural-16'?216:210)});engine.stop();
-  }return results;
- });
- for(const value of audio){assert(value.energy>0.0001,value.id+' produced silence');if(value.id.startsWith('binaural'))assert(value.rightBeat>value.right200*5,value.id+' lost stereo separation');}
  await page.evaluate(()=>navigator.serviceWorker.ready);
  await page.waitForFunction(()=>Boolean(navigator.serviceWorker.controller));
  await context.setOffline(true);await page.reload();
- await page.getByRole('button',{name:'Play sound',exact:true}).click();
- await page.getByRole('button',{name:'Pause sound',exact:true}).waitFor();
- await page.getByRole('button',{name:'Pause sound',exact:true}).click();
- assert.equal(await page.locator('#focus-volume').inputValue(),'15');
- assert.deepEqual(errors,[]);console.log('Themed date/time/task pickers, all themes, responsive audio UI, saved preferences and seven rendered audio presets passed.');
+ await page.getByRole('button',{name:'Play focus sound',exact:true}).click();
+ await page.getByRole('button',{name:'Pause focus sound',exact:true}).click();
+ assert.deepEqual(errors,[]);console.log('Calendar history, themed clock, Spotify collapse, responsive focus and saved offline sound passed.');
  await context.close();
+ const mobile = await browser.newContext({ viewport: { width: 360, height: 760 }, isMobile: true, hasTouch: true, reducedMotion: 'reduce' });
+ await mobile.route('**/*',route=>new URL(route.request().url()).hostname==='127.0.0.1'?route.continue():route.abort());
+ await mobile.addInitScript(() => {
+   if (window !== window.top || location.hostname !== '127.0.0.1') return;
+   globalThis.MobAndroid = { postMessage() {} };
+   localStorage.setItem('mob:welcome:android','true');
+ });
+ const phone = await mobile.newPage();
+ await phone.goto('http://127.0.0.1:4173/#focus');
+ await phone.locator('#focus-stage .time').waitFor();
+ assert.equal(await phone.locator('#sidebar').isVisible(),false);
+ assert.equal(await phone.locator('#mobile-menu').isVisible(),false);
+ assert.equal(await phone.locator('.topbar [data-action="task-new"]').isVisible(),false);
+ assert.equal(await phone.getByRole('navigation',{name:'Mobile workspace'}).getByRole('link',{name:'Settings'}).isVisible(),true);
+ assert.equal(await phone.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1),false);
+ await phone.screenshot({path:'.mob-build/audio-results/focus-android-360.png',fullPage:true});
+ await mobile.close();
 }finally{clearTimeout(deadline);await browser.close();}

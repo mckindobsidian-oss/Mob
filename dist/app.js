@@ -1,7 +1,9 @@
 import { createFlowControls } from "./flow-controls.js";
 import { createFocusAudio, soundPresets } from "./focus-audio.js";
 import { installThemedControls } from "./themed-controls.js";
-import { achievements, activityFor, dayDate, dayKey, defaults, newTimer, nextTimer, normalizeUsername, offsetDay, spotifySource, streakFor, timerLabels, timerRemaining, usageByDay } from "./core.js";
+import { achievements, activityFor, dayDate, dayKey, defaults, earnedFreezes, newTimer, nextTimer, normalizeUsername, offsetDay, spotifySource, streakFor, timerLabels, timerRemaining, usageByDay, wrappedFor } from "./core.js";
+import { cleanSubtasks, focusByTask, getTaskMeta, nextRecurrenceDate, readAllTaskMeta, recurrenceLabels, setTaskMeta } from "./task-extras.js";
+import { buildExportJson, buildFlowCsv, buildTasksCsv, downloadText } from "./export-data.js";
 
 import { connectSupabase, getConfig, publicConfig } from "./supabase.js";
 
@@ -165,13 +167,17 @@ let permissionJourney = 1;
 
 let guest = read("guest", { settings: {}, tasks: [], sessions: [] });
 
-const devicePreferenceKeys = ["theme", "photo", "focus", "short", "long", "interval", "focusGoal", "autoBreak", "autoFocus", "sound", "motion"];
-const devicePreferences = () => read("device-preferences", {});
+const devicePreferenceKeys = ["focus", "short", "long", "interval", "focusGoal", "autoBreak", "autoFocus", "sound", "motion"];
+const devicePreferences = () => {
+  const value = read("device-preferences", {});
+  return Object.fromEntries(devicePreferenceKeys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
+};
 let settings = { ...defaults, ...guest.settings, ...devicePreferences() };
 
 let tasks = guest.tasks;
 
 let sessions = guest.sessions;
+let wilts = guest.wilts || [];
 
 let timer = read("timer:guest", newTimer(settings));
 
@@ -185,9 +191,7 @@ let selectedDay = day;
 
 let month = day.slice(0, 7) + "-01";
 
-let taskFilter = "all";
-
-let taskSearch = "";
+let showUndatedTasks = false;
 
 let sidebarCollapsed = read("sidebar", false);
 
@@ -214,8 +218,12 @@ const scope = () => account?.uid || "guest";
 const timerKey = () => "timer:" + scope();
 
 const queueKey = () => "session-queue:" + scope();
+const wiltQueueKey = () => "wilt-queue:" + scope();
 
-const route = () => Object.hasOwn(views, location.hash.slice(1)) ? location.hash.slice(1) : "today";
+const route = () => {
+  const page = location.hash.slice(1);
+  return page === "calendar" ? "tasks" : Object.hasOwn(views, page) ? page : "today";
+};
 
 let trackingAllowed = read("device-tracking", false);
 
@@ -281,7 +289,7 @@ function changeTheme() {
 
 function saveGuest() {
 
-  guest = { tasks, sessions, settings };
+  guest = { tasks, sessions, settings, wilts };
 
   save("guest", guest);
 
@@ -303,15 +311,13 @@ function saveSettings({ flowTracking, ...changes }) {
 
   }
 
-  if (window.MobAndroid && account) save("android-settings:"+account.uid,{...settings,...changes});
-
   const localChanges = Object.fromEntries(devicePreferenceKeys.filter(key => Object.hasOwn(changes, key)).map(key => [key, changes[key]]));
   if (Object.keys(localChanges).length) save("device-preferences", { ...devicePreferences(), ...localChanges });
   const old = settings;
 
   settings = { ...settings, ...changes };
 
-  if (account && !window.MobAndroid && Object.keys(changes).length) {
+  if (account && Object.keys(changes).length) {
 
     cloud(api.put(account.uid, "profile", "settings", changes).then(() => {
 
@@ -373,6 +379,8 @@ function saveTask(task) {
 
 function deleteTask(key) {
 
+  setTaskMeta(read, save, scope(), key, { recurrence: "", subtasks: [] });
+
   if (account) { tasks=tasks.filter(task=>task.id!==key); render(); sendPlatformSettings(); cloud(api.remove(account.uid, "tasks", key)); return; }
 
   tasks = tasks.filter(task => task.id !== key);
@@ -385,13 +393,24 @@ function deleteTask(key) {
 
 }
 
+function taskMetaFor(task) {
+  const local = getTaskMeta(read, scope(), task.id);
+  const recurrence = typeof task.recurrence === "string" && Object.hasOwn(recurrenceLabels, task.recurrence) ? task.recurrence : local.recurrence;
+  const subtasks = Array.isArray(task.subtasks) ? cleanSubtasks(task.subtasks) : local.subtasks;
+  return { recurrence, subtasks };
+}
+
+function streakOptions(daysMap) {
+  const restDays = Array.isArray(settings.restDays) ? settings.restDays : read("streak-rest:" + scope(), []);
+  const rawBest = streakFor(daysMap, day).best;
+  return { restDays: Array.isArray(restDays) ? restDays : [], freezes: earnedFreezes(rawBest) };
+}
+
 function recordSession(session) {
 
   if (sessions.some(entry => entry.id === session.id)) return;
 
   sessions = [...sessions, session];
-
-  if (window.MobAndroid && account) {save("android-sessions:"+account.uid,sessions);void refreshLeaderboard(true);return;}
 
   if (account) {
 
@@ -399,7 +418,7 @@ function recordSession(session) {
 
     save(queueKey(), { ...queue, [session.id]: session });
 
-    void syncSessions();
+    if (!window.MobAndroid) void syncSessions();
 
   } else saveGuest();
 
@@ -409,35 +428,38 @@ function recordSession(session) {
 
 async function syncSessions() {
 
-  if (window.MobAndroid || !account || syncSessionBusy || !navigator.onLine) return;
+  if (!account || syncSessionBusy || !navigator.onLine) return;
 
   const uid = account.uid;
 
   const key = queueKey();
+  const wiltKey = wiltQueueKey();
 
   const queue = read(key, {});
+  const wiltQueue = read(wiltKey, {});
 
-  if (!Object.keys(queue).length) return;
+  if (!Object.keys(queue).length && !Object.keys(wiltQueue).length) return;
 
   syncSessionBusy = true;
 
   try {
 
-    for (const { id, ...session } of Object.values(queue)) {
-
-      if (account?.uid !== uid) break;
-
-      await api.put(uid, "sessions", id, session);
-
-      const current = read(key, {});
-
-      delete current[id];
-
-      save(key, current);
-
+    const queued = Object.values(queue);
+    const fresh = queued.filter(session => !session.androidDeviceId);
+    const batch = (fresh.length ? fresh : queued).slice(0, 100);
+    const wiltBatch = Object.values(wiltQueue).slice(0, 100);
+    for (const [storageKey, rows, write] of [
+      [key, batch, api.putSessions],
+      [wiltKey, wiltBatch, api.putWilts]
+    ]) {
+      if (!rows.length) continue;
+      await write(uid, rows);
+      const current = read(storageKey, {});
+      for (const row of rows) delete current[row.id];
+      save(storageKey, current);
     }
 
-    if (route() === "social") void refreshLeaderboard(true);
+    if (account?.uid === uid && route() === "social") void refreshLeaderboard();
 
   } catch {
 
@@ -451,11 +473,25 @@ async function syncSessions() {
 
 }
 
+function settleWilt(now) {
+  if (timer.mode !== "focus" || timer.endsAt || !timer.id || !Number.isFinite(timer.pausedAt) || now < timer.pausedAt + 5000) return;
+  if (wilts.some(plant => plant.id === timer.id)) return;
+  const plant = { id: timer.id, day: dayKey(timer.pausedAt + 5000) };
+  wilts = [...wilts, plant];
+  if (account) {
+    const key = wiltQueueKey();
+    save(key, { ...read(key, {}), [plant.id]: plant });
+    if (!window.MobAndroid) void syncSessions();
+  } else saveGuest();
+  toast("A Withered Sapling was added to your garden.");
+  if (route() === "profile") render();
+}
 
 
 function navigationOrder() {
   const saved=read("navigation-order",[]);
-  return [...new Set([...saved, ...Object.keys(views)])].filter(key => views[key] && !["calendar", "settings", "profile"].includes(key));
+  const available = window.MobAndroid ? ["today", "tasks", "focus", "social", "settings"] : ["today", "tasks", "focus", "flow", "social"];
+  return [...new Set([...saved, ...available])].filter(key => available.includes(key));
 }
 let customAvatar = "";
 function avatarMarkup() {
@@ -521,15 +557,27 @@ function orderTasks(list) {
 
 }
 
-function taskRows(list, empty = "No tasks here yet.") {
+function taskRows(list, empty = "No tasks here yet.", showCompleted = false) {
 
   if (!list.length) return `<div class="empty">${empty}</div>`;
+
+  const taskFocus = focusByTask(sessions);
 
   const row = task => {
 
     const completed = Boolean(task.completedDay);
+    const focus = taskFocus.get(task.id);
+    const meta = taskMetaFor(task);
+    const doneSteps = meta.subtasks.filter(item => item.done).length;
 
-    const details = [task.date ? (task.date === day ? "Today" : formatDay(task.date, { month: "short", day: "numeric" })) : "", task.time].filter(Boolean).join(" · ");
+    const details = [
+      task.date ? (task.date === day ? "Today" : formatDay(task.date, { month: "short", day: "numeric" })) : "",
+      task.completedDay && task.completedDay !== task.date ? "Done " + formatDay(task.completedDay, { month: "short", day: "numeric" }) : "",
+      task.time,
+      meta.recurrence ? recurrenceLabels[meta.recurrence] : "",
+      meta.subtasks.length ? `${doneSteps}/${meta.subtasks.length} steps` : "",
+      focus ? `${timeUsed(focus.minutes * 60)} (${focus.sessions})` : ""
+    ].filter(Boolean).join(" · ");
 
     return `<div class="task-row ${completed ? "completed" : ""}">
 
@@ -545,6 +593,7 @@ function taskRows(list, empty = "No tasks here yet.") {
 
   };
   const ordered = orderTasks(list);
+  if (showCompleted) return ordered.map(row).join("");
   const open = ordered.filter(task => !task.completedDay);
   const completed = ordered.filter(task => task.completedDay);
   return open.map(row).join("") + (completed.length
@@ -573,13 +622,23 @@ function gardenTree() {
   </svg>`;
 }
 
+function witheredTree() {
+  return `<svg viewBox="0 0 144 144" aria-hidden="true">
+    <ellipse cx="72" cy="127" rx="29" ry="5" class="garden-tree-shadow"/>
+    <g fill="none" stroke="#8d6b49" stroke-linecap="round" stroke-linejoin="round">
+      <path stroke-width="6" d="M72 126q-4-19 0-39t-3-27q-5-9-16-7"/>
+      <path stroke-width="4" d="M71 100Q56 91 50 76l-12-5m34 26q14-8 18-25l10-6M68 82q10-9 11-22l6-5"/>
+      <path stroke-width="2" d="m51 80-7-4-1-8m43 13 8-4 5 2m-31-9-8-3"/>
+    </g>
+  </svg>`;
+}
+
 function focusGarden() {
   const todayTrees = sessions.filter(session => session.day === day).length;
   return `<div class="focus-garden">
     <div class="garden-heading"><div><strong>Focus garden</strong><span data-garden-caption></span></div><span class="garden-today">${todayTrees} ${todayTrees === 1 ? "tree" : "trees"} today</span></div>
     <div class="garden-scene" id="garden-scene" aria-hidden="true">
-      <span class="garden-sun"></span><span class="garden-hill garden-hill-far"></span><span class="garden-hill garden-hill-near"></span>
-      <span class="garden-lawn"></span><span class="garden-plant">${gardenTree()}</span>
+      <span class="garden-lawn"></span><span class="garden-plant">${gardenTree()}</span><span class="garden-plant garden-withered">${witheredTree()}</span>
     </div>
   </div>`;
 }
@@ -628,29 +687,47 @@ const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
 let clipOverride;
 
-let spotifyOpen = false;
+let spotifyOpen = true;
+let expandedSpotifyOpen = false;
 let focusSound;
-let soundBusy=false;
-let soundMinutes = read("sound-minutes", 25) === 60 ? 60 : 25;
-function soundSettings(){const value=settings.focusAudio;return {preset:soundPresets.some(([id])=>id===value?.preset)?value.preset:"brown",volume:Number.isFinite(value?.volume)?Math.max(0,Math.min(1,value.volume)):0.5};}
+let soundBusy = false;
+function soundSettings() {
+  const value = settings.focusAudio;
+  return {
+    preset: soundPresets.some(([key]) => key === value?.preset) ? value.preset : "rain",
+    volume: Number.isFinite(value?.volume) ? Math.max(0, Math.min(1, value.volume)) : .5,
+    minutes: [25, 60].includes(value?.minutes) ? value.minutes : 0
+  };
+}
 function soundCard() {
-  const { preset } = soundSettings();
-  return `<section class="card focus-sounds">
-    ${sectionTitle("music", "Focus sounds", "")}
-    <p class="small-text muted">Use stereo headphones for binaural beats.</p>
-    <div class="sound-preset-grid">${soundPresets.map(([key, label]) =>
-      `<button type="button" class="sound-preset ${preset === key ? "active" : ""}" data-action="sound-preset" data-id="${key}" aria-pressed="${preset === key}"><strong>${label}</strong></button>`).join("")}</div>
-    <div class="sound-playback"><label class="field">Duration<select id="sound-duration" ${focusSound?.playing || soundBusy ? "disabled" : ""}><option value="25" ${soundMinutes === 25 ? "selected" : ""}>25 minutes</option><option value="60" ${soundMinutes === 60 ? "selected" : ""}>1 hour</option></select></label><label class="field">Volume<input id="sound-volume" type="range" min="0" max="100" value="${Math.round(soundSettings().volume*100)}"></label></div>
-    <button class="button primary" data-action="sound-toggle" ${soundBusy ? "disabled" : ""}>${icon(focusSound?.playing ? "pause" : "play")} ${focusSound?.playing ? "Stop sound" : "Play sound"}</button>
-  </section>`;
+  const { preset, minutes, volume } = soundSettings();
+  return `<form id="sound-form" class="dialog-body">
+    <label class="field">Sound<select name="preset">${soundPresets.map(([key, label]) =>
+      `<option value="${key}" ${preset === key ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+    <label class="field">Duration<select name="minutes">${[[0, "Loop until paused"], [25, "25 minutes"], [60, "1 hour"]].map(([value, label]) =>
+      `<option value="${value}" ${minutes === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+    <label class="field sound-volume"><span>Volume <output id="sound-volume-value">${Math.round(volume * 100)}%</output></span><input name="volume" type="range" min="0" max="100" value="${Math.round(volume * 100)}"></label>
+    <button class="button primary" type="submit">Save sound preferences</button>
+  </form>`;
+}
+
+function focusSoundButton() {
+  const playing = Boolean(focusSound?.playing);
+  const label = playing ? "Pause focus sound" : "Play focus sound";
+  return `<button class="icon-button stage-icon" data-action="sound-toggle" aria-label="${label}" aria-pressed="${playing}" title="${label}" ${soundBusy ? "disabled" : ""}>${icon(playing ? "pause" : "play")}</button>`;
 }
 
 async function toggleFocusSound(){
  if(soundBusy)return;
  focusSound ||= createFocusAudio(() => render());
- if(focusSound.playing){focusSound.stop();render();return;}
- soundBusy=true;render();
- try {const value=soundSettings();await focusSound.play(value.preset,value.volume,soundMinutes);}catch(error){toast(error.message||"Sound could not start. Tap Play to retry.");}
+ if(focusSound.playing){focusSound.pause();render();return;}
+  soundBusy=true;
+  try {
+    const { preset, volume, minutes } = soundSettings();
+    const playback = focusSound.play(preset, volume, minutes);
+    render();
+    await playback;
+  } catch(error){toast(error.message||"Sound could not start. Tap Play to retry.");}
  finally{soundBusy=false;render();}
 }
 
@@ -659,13 +736,13 @@ async function toggleFocusSound(){
 
 function focusView() {
 
-  return `${heading("Focus", "Choose a task and give it your full attention.")}
+  return `${heading("Focus")}
 
-    <div class="focus-layout">
+    <div class="focus-layout" id="focus-layout">
 
       <section class="focus-stage" id="focus-stage" aria-label="Pomodoro timer">
 
-        <video muted loop playsinline preload="none" poster="./focus-coast.jpg" aria-hidden="true"></video>
+        <video muted loop playsinline preload="none" poster="./focus-shore.jpg" aria-hidden="true"></video>
 
         <div class="stage-controls" id="stage-controls"></div>
 
@@ -676,7 +753,7 @@ function focusView() {
         <div class="form-actions" id="music-actions"></div>
         <div id="spotify-player"></div>
 
-      </section>${soundCard()}</div>
+      </section></div>
 
     </div>`;
 
@@ -685,18 +762,20 @@ function focusView() {
 
 
 function renderFocus() {
-  const soundRoot=$(".focus-sounds");
-  if(soundRoot) soundRoot.outerHTML=soundCard();
 
   const stage = $("#focus-stage");
 
-  const fullscreen = document.fullscreenElement === stage;
+  const layout = $("#focus-layout");
+  const fullscreen = document.fullscreenElement === layout;
+  const expanded = theater || fullscreen;
+  if (!expanded) expandedSpotifyOpen = false;
 
-  const showMotion = clipOverride ?? (settings.motion && !reducedMotion.matches && !matchMedia("(pointer: coarse)").matches && !navigator.connection?.saveData);
+  const canPlayByDefault = window.MobAndroid || (!matchMedia("(pointer: coarse)").matches && !navigator.connection?.saveData);
+  const showMotion = clipOverride ?? (settings.motion && !reducedMotion.matches && canPlayByDefault);
 
   const video = stage.querySelector("video");
 
-  stage.classList.toggle("expanded", theater);
+  layout.classList.toggle("expanded", expanded);
 
   stage.classList.toggle("motion-on", showMotion);
 
@@ -704,7 +783,7 @@ function renderFocus() {
 
   if (showMotion) {
 
-    if (!video.getAttribute("src")) video.src = "./focus-coast.mp4";
+    if (!video.getAttribute("src")) video.src = "./focus-shore-loop.mp4";
 
     if (video.paused) void video.play().catch(() => {});
 
@@ -713,6 +792,7 @@ function renderFocus() {
   $("#stage-controls").innerHTML = `
 
     <div class="stage-tools">
+      ${focusSoundButton()}
 
       <button class="icon-button stage-icon" data-action="motion" aria-pressed="${showMotion}" aria-label="${showMotion ? "Pause video" : "Play video"}" title="${showMotion ? "Pause video" : "Play video"}">${icon("video")}</button>
 
@@ -724,18 +804,13 @@ function renderFocus() {
 
     ${focusMarkup(true)}`;
 
-  const music=$(".music-card"),column=$(".focus-audio-column");
-  if(music&&column){
-    if(theater||fullscreen){if(music.parentElement!==stage)stage.append(music);music.classList.add("mini-spotify");}
-    else{if(music.parentElement!==column)column.prepend(music);music.classList.remove("mini-spotify");}
-  }
-  renderMusic();
+  renderMusic(expanded);
 
 }
 
 
 
-function renderMusic() {
+function renderMusic(expanded) {
 
   let url = "";
 
@@ -752,7 +827,8 @@ function renderMusic() {
   const player = $("#spotify-player");
 
 
-  if (spotifyOpen) {
+  const open = expanded ? expandedSpotifyOpen : spotifyOpen;
+  if (open || player.dataset.source) {
 
     url ||= "https://open.spotify.com/playlist/37i9dQZF1DWZeKCadgRdKQ";
 
@@ -766,21 +842,16 @@ function renderMusic() {
 
     }
 
-  } else if (player.dataset.source) {
-
-    player.replaceChildren();
-
-    delete player.dataset.source;
-
   }
 
-  const frame=player.querySelector("iframe");if(frame)frame.height="152";
+  player.hidden = !open;
+  const frame = player.querySelector("iframe");
+  if (frame) frame.height = expanded ? "152" : "352";
 
   const actions = $("#music-actions");
 
-  const open = spotifyOpen;
-  const label = open ? "Close Spotify player" : "Open Spotify player";
-  const markup = `<button class="button spotify-launcher" data-action="spotify-player" aria-expanded="${open}" aria-label="${label}" title="${label}">${icon("spotify")}</button>${open ? '<button class="button" data-action="spotify-link">Change Spotify link</button>' : ""}`;
+  const label = open ? "Minimize Spotify player" : "Expand Spotify player";
+  const markup = `<button class="button spotify-launcher" data-action="spotify-player" aria-controls="spotify-player" aria-expanded="${open}" aria-label="${label}" title="${label}">${open ? "− Spotify" : icon("spotify")}</button>${open && !expanded ? '<button class="button" data-action="spotify-link">Change Spotify link</button>' : ""}`;
 
   if (actions.innerHTML !== markup) actions.innerHTML = markup;
 
@@ -790,7 +861,7 @@ function renderMusic() {
 
 async function fullScreen() {
 
-  const stage = $("#focus-stage");
+  const stage = $("#focus-layout");
 
   if (!stage) return;
 
@@ -832,7 +903,7 @@ function todayView() {
 
   const days = activityFor(tasks, sessions);
 
-  const streak = streakFor(days, day).current;
+  const streak = streakFor(days, day, streakOptions(days)).current;
 
   const focusCount = sessions.filter(session => session.day === day).length;
 
@@ -868,6 +939,7 @@ function todayView() {
 
 let achievementScope=null;
 let achievementReady={tasks:false,sessions:false};
+let achievementTimeout;
 function checkAchievements(){
  if(account&&(!achievementReady.tasks||!achievementReady.sessions))return;
  const uid=scope(),key='achievement-notices:'+uid,earned=achievements(tasks,sessions,day).filter(b=>b.current>=b.goal).map(b=>b.name);
@@ -875,7 +947,11 @@ function checkAchievements(){
  const previous=read(key,[]),fresh=earned.filter(name=>!previous.includes(name));
  if(!fresh.length)return;save(key,[...new Set([...previous,...fresh])]);
  let popup=document.querySelector('#achievement-popup');if(!popup){popup=document.createElement('div');popup.id='achievement-popup';popup.className='achievement-popup';popup.setAttribute('role','status');popup.setAttribute('aria-live','polite');document.body.append(popup);}
- popup.innerHTML='<strong>Achievement unlocked</strong><span>'+fresh.map(escape).join(' · ')+'</span><button type="button" aria-label="Dismiss achievement">×</button>';popup.hidden=false;popup.querySelector('button').onclick=()=>popup.hidden=true;setTimeout(()=>popup.hidden=true,6500);
+ popup.innerHTML=`<span class="achievement-celebration" aria-hidden="true">${icon("spark")}</span><div><small>Achievement unlocked</small><strong>${fresh.map(escape).join(" · ")}</strong></div><button type="button" aria-label="Dismiss achievement">×</button>`;
+ popup.hidden=false;
+ popup.querySelector('button').onclick=()=>popup.hidden=true;
+ clearTimeout(achievementTimeout);
+ achievementTimeout=setTimeout(()=>popup.hidden=true,6500);
 }
 function achievementView() {
 
@@ -901,32 +977,6 @@ function achievementView() {
 
 function tasksView() {
 
-  const options = { all: "All", open: "Open", completed: "Completed" };
-
-  const search = taskSearch.toLocaleLowerCase().trim();
-
-  const list = tasks.filter(task => (taskFilter === "all" || Boolean(task.completedDay) === (taskFilter === "completed"))
-
-    && (task.title + " " + task.project).toLocaleLowerCase().includes(search));
-
-  const filters = Object.entries(options).map(([value, label]) => `<button class="${taskFilter === value ? "active" : ""}" aria-pressed="${taskFilter === value}" data-action="task-filter" data-id="${value}">${label}</button>`).join("");
-
-  return `${heading("Tasks", "Keep track of what you want to get done.", `<a class="button" href="#calendar" aria-keyshortcuts="Alt+Shift+C" title="Calendar (Alt+Shift+C)">${icon("calendar")} Calendar</a>`)}<section class="card">
-
-    <div class="task-tools"><div class="segments" aria-label="Filter tasks">${filters}</div><input id="task-search" type="search" aria-label="Search tasks" placeholder="Search tasks" value="${escape(taskSearch)}"></div>
-
-    <div class="task-list">${taskRows(list, "No tasks match this view.")}</div>
-
-    <div class="task-footer"><button class="text-action" data-action="task-new">${icon("plus")} Add a task</button></div>
-
-    </section>`;
-
-}
-
-
-
-function calendarView() {
-
   const first = dayDate(month);
 
   const gridStart = offsetDay(month, -((first.getDay() + 6) % 7));
@@ -935,7 +985,9 @@ function calendarView() {
 
   for (const task of tasks) {
 
-    if (task.date) taskCounts.set(task.date, (taskCounts.get(task.date) || 0) + 1);
+    for (const key of new Set([task.date, task.completedDay].filter(Boolean))) {
+      taskCounts.set(key, (taskCounts.get(key) || 0) + 1);
+    }
 
   }
 
@@ -945,19 +997,24 @@ function calendarView() {
 
     const count = taskCounts.get(key) || 0;
 
-    return `<button class="calendar-day ${key === selectedDay ? "selected" : ""} ${key === day ? "today" : ""} ${key.slice(0,7) !== month.slice(0,7) ? "other" : ""}" data-action="calendar-day" data-id="${key}" aria-label="${longDay(key)}, ${count} tasks" aria-pressed="${key === selectedDay}">${Number(key.slice(8))}<span class="calendar-mark ${count ? "" : "none"}" style="width:${Math.min(count, 4) * 4 + 5}px"></span></button>`;
+    const selected = !showUndatedTasks && key === selectedDay;
+    return `<button class="calendar-day ${selected ? "selected" : ""} ${key === day ? "today" : ""} ${key.slice(0,7) !== month.slice(0,7) ? "other" : ""}" data-action="calendar-day" data-id="${key}" aria-label="${longDay(key)}, ${count} tasks" aria-pressed="${selected}">${Number(key.slice(8))}<span class="calendar-mark ${count ? "" : "none"}" style="width:${Math.min(count, 4) * 4 + 5}px"></span></button>`;
 
   }).join("");
 
   const headers = Array.from({ length: 7 }, (_, index) => `<span class="weekday">${formatDay(offsetDay(gridStart, index), { weekday: "short" })}</span>`).join("");
 
-  const list = tasks.filter(task => task.date === selectedDay);
+  const list = tasks.filter(task => showUndatedTasks
+    ? !task.date && !task.completedDay
+    : task.date === selectedDay || task.completedDay === selectedDay);
+  const undated = tasks.filter(task => !task.date && !task.completedDay).length;
 
-  return `${heading("Calendar", "See your tasks by due date.", `<a class="button" href="#tasks">${icon("tasks")} Tasks</a>`)}<div class="calendar-layout"><section class="card">
+  return `${heading("Tasks")}<div class="calendar-layout"><section class="card">
 
     <div class="card-header"><h2>${dateWithYear(month)}</h2><div class="section-actions"><button class="icon-button small" data-action="month-prev" aria-label="Previous month">${icon("chevron-left")}</button><button class="text-action" data-action="month-today">Today</button><button class="icon-button small" data-action="month-next" aria-label="Next month">${icon("chevron-right")}</button></div></div>
 
-    <div class="calendar-grid">${headers}${days}</div></section><section class="card">${sectionTitle("calendar", longDay(selectedDay), `${list.length} ${list.length === 1 ? "task" : "tasks"}`)}<div class="task-list">${taskRows(list, "Nothing scheduled for this day.")}</div><div class="task-footer"><button class="text-action" data-action="task-new" data-id="${selectedDay}">${icon("plus")} Add a task</button></div></section></div>`;
+    <div class="calendar-grid">${headers}${days}</div>
+    ${undated ? `<button class="text-action calendar-undated" data-action="undated" aria-pressed="${showUndatedTasks}">Undated tasks (${undated})</button>` : ""}</section><section class="card">${sectionTitle("calendar", showUndatedTasks ? "Undated tasks" : longDay(selectedDay), `${list.length} ${list.length === 1 ? "task" : "tasks"}`)}<div class="task-list">${taskRows(list, "No tasks for this date.", true)}</div>${window.MobAndroid ? "" : `<div class="task-footer"><button class="text-action" data-action="task-new" data-id="${selectedDay}">${icon("plus")} Add a task</button></div>`}</section></div>`;
 
 }
 
@@ -977,15 +1034,7 @@ async function refreshLeaderboard(force = false) {
 
   try {
 
-    let data;
-    if(window.MobAndroid){
-      let device=read("social-device","");if(!device){device=crypto.randomUUID();save("social-device",device);}
-      const minutes=[...new Map(sessions.map(session=>[session.id,session])).values()].reduce((sum,session)=>sum+Math.max(0,Number(session.minutes)||0),0);
-      const result=await api.androidSocial(device,minutes);
-      if(account?.uid!==uid)return;
-      settings={...settings,shareScore:result.sharing===true};
-      save("android-settings:"+uid,settings);data=result.rows||[];
-    }else data=await api.leaderboard();
+    const data = await api.leaderboard();
 
     if (account?.uid !== uid) return;
 
@@ -1251,6 +1300,9 @@ function render() {
   if (page === "settings") settingsLink.setAttribute("aria-current", "page");
   else settingsLink.removeAttribute("aria-current");
   document.body.classList.toggle("android-app",Boolean(window.MobAndroid));
+  $("#sidebar").inert = Boolean(window.MobAndroid);
+  $("#mobile-menu").hidden = Boolean(window.MobAndroid);
+  $(".new-button").hidden = Boolean(window.MobAndroid);
   $(".mobile-account").innerHTML=avatarMarkup();
 
   $("#nav").innerHTML = nav;
@@ -1265,7 +1317,7 @@ function render() {
 
   $("#crumb").textContent = views[page][0];
 
-  const markup = { today: todayView, tasks: tasksView, calendar: calendarView, social: socialView, focus: focusView, flow: flowView, settings: settingsView, profile: profileView };
+  const markup = { today: todayView, tasks: tasksView, social: socialView, focus: focusView, flow: flowView, settings: settingsView, profile: profileView };
 
   const active = document.activeElement;
 
@@ -1326,10 +1378,11 @@ function drawClock() {
   if (garden) {
     const isFocus = timer.mode === "focus";
     const progress = isFocus ? Math.max(0, Math.min(1, 1 - remaining / timer.duration)) : 0;
-    const phase = !isFocus ? "rest" : !timer.id ? "seed" : progress < .33 ? "sprout" : progress < .67 ? "sapling" : "canopy";
+    const withered = isFocus && !timer.endsAt && wilts.some(plant => plant.id === timer.id);
+    const phase = !isFocus ? "rest" : !timer.id ? "seed" : withered ? "withered" : progress < .33 ? "sprout" : progress < .67 ? "sapling" : "canopy";
     if (garden.dataset.phase !== phase) garden.dataset.phase = phase;
     const caption = $("[data-garden-caption]");
-    const label = !isFocus ? "Rest between sessions" : !timer.id ? "Start a session to plant a seed" : !timer.endsAt ? "Growth paused" : `${Math.floor(progress * 100)}% grown`;
+    const label = !isFocus ? "Rest between sessions" : !timer.id ? "Start a session to plant a seed" : withered ? "Withered Sapling · Resume to plant again" : !timer.endsAt ? "Growth paused" : `${Math.floor(progress * 100)}% grown`;
     if (caption.textContent !== label) caption.textContent = label;
   }
   document.title = timer.endsAt ? `${time} · ${timerLabels[timer.mode]} · Mob` : `Mob · ${views[route()][0]}`;
@@ -1654,6 +1707,7 @@ function tick() {
   }
 
   if (timer.endsAt && timer.endsAt <= now) finishTimer(now);
+  settleWilt(now);
 
   drawClock();
 
@@ -1698,11 +1752,23 @@ dialog.addEventListener("close", () => {
 
 
 
+let draftSubtasks = [];
+function renderDraftSubtasks() {
+  const list = $("#subtask-draft-list");
+  if (!list) return;
+  list.innerHTML = draftSubtasks.length
+    ? draftSubtasks.map((item, index) => `<li class="subtask-draft-item"><label><input type="checkbox" data-subtask-toggle="${index}" ${item.done ? "checked" : ""}><span>${escape(item.text)}</span></label><button type="button" class="icon-button small" data-subtask-remove="${index}" aria-label="Remove step">${icon("close")}</button></li>`).join("")
+    : '<li class="small-text muted">No checklist steps yet.</li>';
+}
+
 function taskDialog(key, date) {
 
   const task = tasks.find(item => item.id === key);
 
-  const value = task || { title: "", date: date || day, project: "", time: "", priority: "medium" };
+  const value = task || { title: "", date: date || day, project: "", time: "", priority: "medium", recurrence: "", subtasks: [] };
+  const meta = task ? taskMetaFor(task) : { recurrence: "", subtasks: [] };
+  draftSubtasks = cleanSubtasks(meta.subtasks);
+  const repeatOptions = Object.entries(recurrenceLabels).map(([k, label]) => `<option value="${k}" ${meta.recurrence === k ? "selected" : ""}>${label}</option>`).join("");
 
   modal("task", task ? "Edit task" : "New task", `<form id="task-form" class="dialog-body" data-id="${escape(key || "")}">
 
@@ -1710,13 +1776,16 @@ function taskDialog(key, date) {
 
     <div class="form-grid"><label class="field">Due date<input name="date" type="date" min="1900-01-01" max="2199-12-31" value="${escape(value.date)}"></label><label class="field">Reminder time<input name="time" type="time" value="${escape(value.time)}"></label></div>
 
-    <label class="field">Project<input name="project" maxlength="35" value="${escape(value.project)}" placeholder="Optional"></label>
+    <div class="form-grid"><label class="field">Project<input name="project" maxlength="35" value="${escape(value.project)}" placeholder="Optional"></label><label class="field">Repeat<select name="recurrence">${repeatOptions}</select></label></div>
 
     <fieldset class="field priority-group"><legend>Priority</legend><div class="segments priority-options">${Object.entries({ low: "Low", medium: "Medium", high: "High" }).map(([level, label]) => `<label><input type="radio" name="priority" value="${level}" ${level === value.priority ? "checked" : ""}><span class="priority-${level}">${label}</span></label>`).join("")}</div></fieldset>
+
+    <div class="field"><label>Checklist steps</label><div class="subtask-add-row"><input id="subtask-input" type="text" maxlength="120" placeholder="Add a step"><button type="button" class="button" data-action="subtask-add">Add</button></div><ul class="subtask-draft-list" id="subtask-draft-list"></ul></div>
 
     <p class="error" role="alert"></p>
 
     <div class="form-actions">${task ? `<button type="button" class="button danger" data-action="task-delete-confirm" data-id="${escape(key)}">Delete</button>` : ""}<button type="button" class="button" data-action="close">Cancel</button><button class="button primary" type="submit">Save task</button></div></form>`);
+  renderDraftSubtasks();
 
 }
 
@@ -1748,7 +1817,7 @@ function openSettings(tab = "appearance") {
 }
 function settingsView(tab = settingsTab) {
 
-  const tabs = { appearance: "Appearance", timer: "Timer", ...(window.MobDesktop?.usageReminder ? { usage: "Usage reminder" } : {}), ...(window.MobAndroid?{shorts:"Shorts",navigation:"Navigation"}:{}) };
+  const tabs = { appearance: "Appearance", timer: "Timer", sounds: "Focus sounds", ...(window.MobDesktop?.usageReminder ? { usage: "Usage reminder" } : {}), ...(window.MobAndroid?{shorts:"Shorts",navigation:"Navigation"}:{}) };
   if(!tabs[tab])tab="appearance";
 
   const nav = `<div class="segments settings-tabs" aria-label="Settings sections">${Object.entries(tabs).map(([key, label]) =>
@@ -1785,13 +1854,17 @@ function settingsView(tab = settingsTab) {
 
   </form>`;
 
+  const restDays = new Set(Array.isArray(settings.restDays) ? settings.restDays : read("streak-rest:" + scope(), []));
+  const weekdayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   const timerForm = `<form id="settings-form" class="dialog-body">
 
     <div class="form-grid">${numberField("focus", "Focus minutes", 1, 120)}${numberField("short", "Short break minutes", 1, 60)}${numberField("long", "Long break minutes", 1, 90)}${numberField("interval", "Rounds per long break", 2, 12)}${numberField("focusGoal", "Daily focus goal", 1, 20)}</div>
 
-    ${switchField("autoBreak", "Automatically start breaks")}${switchField("autoFocus", "Automatically start focus sessions")}${switchField("sound", "Play a chime when a phase ends")}${switchField("motion", "Play the background video on desktop")}
+    ${switchField("autoBreak", "Automatically start breaks")}${switchField("autoFocus", "Automatically start focus sessions")}${switchField("sound", "Play a chime when a phase ends")}${switchField("motion", "Play the background video")}
 
-    <div class="form-actions"><button type="button" class="button" data-action="notifications">Notifications</button><button class="button primary" type="submit">Save settings</button></div>
+    <fieldset class="field"><legend>Streak rest days (synced with your account)</legend><div class="rest-days-row">${weekdayNames.map((label, i) => `<label class="rest-day-chip"><input type="checkbox" name="restDays" value="${i}" ${restDays.has(i) ? "checked" : ""}><span>${label}</span></label>`).join("")}</div></fieldset>
+
+    <div class="form-actions"><button type="button" class="button" data-action="notifications">Notifications</button><button type="button" class="button" data-action="export-json">Export backup</button><button class="button primary" type="submit">Save settings</button></div>
 
   </form>`;
 
@@ -1799,7 +1872,8 @@ function settingsView(tab = settingsTab) {
   const navigation = `<div class="dialog-body"><p>Arrange the bottom bar in the order that works for you. Changes stay on this device.</p><ol class="navigation-editor">${navigationOrder().map((key,i)=>`<li><span>${icon(views[key][1])} ${views[key][0]}</span><button class="icon-button small" data-action="nav-move" data-id="${key}:-1" aria-label="Move ${views[key][0]} earlier" ${i===0?"disabled":""}>${icon("chevron-left")}</button><button class="icon-button small" data-action="nav-move" data-id="${key}:1" aria-label="Move ${views[key][0]} later" ${i===navigationOrder().length-1?"disabled":""}>${icon("chevron-right")}</button></li>`).join("")}</ol><button class="button" data-action="nav-reset">Reset order</button></div>`;
   const reminder = read("usage-reminder", { at: "20:00", enabled: false });
   const usage = `<form id="usage-reminder-form" class="dialog-body"><h3>Daily desktop usage</h3><p>See how much time you’ve spent in desktop apps today. Mob must be running with foreground tracking enabled.</p><label class="switch"><input name="enabled" type="checkbox" ${reminder.enabled ? "checked" : ""}> Show a daily Windows notification</label><label class="field">Local time<input name="at" type="time" required value="${escape(reminder.at)}"></label><button class="button primary" type="submit">Save reminder</button></form>`;
-  return `${heading("Settings")}<section class="card settings-page">${nav}${({ appearance, timer: timerForm, shorts, navigation, usage })[tab]}</section>`;
+  const panels = { appearance, timer: timerForm, shorts, navigation, usage };
+  return `${heading("Settings")}<section class="card settings-page">${nav}${tab === "sounds" ? soundCard() : panels[tab]}</section>`;
 
 }
 
@@ -1857,14 +1931,15 @@ function notificationDialog() {
 
 const grovePageSize = 24;
 function openGrove(requestedPage = 0) {
-  if (!account || !sessions.length) return;
-  const pageCount = Math.ceil(sessions.length / grovePageSize);
+  if (!account) return;
+  const plants = [...sessions, ...wilts.map(plant => ({ ...plant, withered: true }))];
+  const pageCount = Math.max(1, Math.ceil(plants.length / grovePageSize));
   const page = Math.min(pageCount - 1, Math.max(0, Number(requestedPage) || 0));
   const start = page * grovePageSize;
-  const trees = [...sessions].reverse().sort((a, b) => b.day.localeCompare(a.day)).slice(start, start + grovePageSize);
-  modal("grove", "Your grove", `<div class="dialog-body">
-    <p class="muted">${start + 1}–${start + trees.length} of ${sessions.length} trees</p>
-    <ul class="grove-grid">${trees.map(session => `<li title="${escape(formatDay(session.day, { dateStyle: "medium" }))}">${gardenTree()}<span>${escape(formatDay(session.day, { month: "short", day: "numeric" }))}</span><small>${timeUsed(session.minutes * 60)}</small></li>`).join("")}</ul>
+  const trees = plants.reverse().sort((a, b) => b.day.localeCompare(a.day)).slice(start, start + grovePageSize);
+  modal("grove", "Your garden", `<div class="dialog-body garden-visit">
+    <p class="garden-guide">${sessions.length} grown · ${wilts.length} withered</p>
+    ${trees.length ? `<ul class="grove-grid">${trees.map(plant => `<li title="${escape(formatDay(plant.day, { dateStyle: "medium" }))}">${plant.withered ? witheredTree() : gardenTree()}<span>${plant.withered ? "Withered Sapling" : "Focus tree"}</span><small>${escape(formatDay(plant.day, { month: "short", day: "numeric" }))}${plant.withered ? "" : " · " + timeUsed(plant.minutes * 60)}</small></li>`).join("")}</ul>` : '<p class="empty">Finish a focus session to grow your first tree.</p>'}
     ${pageCount > 1 ? `<div class="form-actions grove-pages" aria-label="Grove pages">
       <button class="button" data-action="open-grove" data-id="${page - 1}" ${page === 0 ? "disabled" : ""}>Previous</button>
       <button class="button" data-action="open-grove" data-id="${page + 1}" ${page + 1 === pageCount ? "disabled" : ""}>Next</button>
@@ -1891,17 +1966,42 @@ function focusHeatmap() {
     <div class="heat-legend" aria-label="From no focus time to two hours or more">Less ${[0, 1, 2, 3, 4].map(level => `<span class="heat-cell" data-level="${level}" aria-hidden="true"></span>`).join("")} More</div>`;
 }
 
+function openWrapped() {
+  if (!account) return;
+  const stats = wrappedFor(tasks, sessions, 2026);
+  const maximum = Math.max(1, ...stats.months);
+  const chart = stats.months.map((minutes, index) => {
+    const key = `2026-${String(index + 1).padStart(2, "0")}-01`;
+    const label = formatDay(key, { month: "short" });
+    return `<li title="${escape(label)} · ${timeUsed(minutes * 60)}" aria-label="${escape(label)}: ${timeUsed(minutes * 60)}"><span style="--total:${minutes / maximum * 100}%"></span><small>${escape(label.slice(0, 3))}</small></li>`;
+  }).join("");
+  modal("wrapped", "Your 2026 Wrapped", `<div class="dialog-body wrapped-body">
+    ${stats.sessions || stats.tasks ? `<div class="wrapped-hero"><span>Time in focus</span><strong>${timeUsed(stats.minutes * 60)}</strong></div>
+    <div class="wrapped-stats">
+      <div><strong>${stats.sessions}</strong><span>Sessions completed</span></div>
+      <div><strong>${stats.tasks}</strong><span>Tasks completed</span></div>
+      <div><strong>${stats.days}</strong><span>Days you focused</span></div>
+      <div><strong>${stats.longest}</strong><span>Longest streak in days</span></div>
+    </div>
+    ${stats.topDay ? `<p>On your biggest focus day, ${escape(formatDay(stats.topDay[0], { month: "long", day: "numeric" }))}, you logged <strong>${timeUsed(stats.topDay[1] * 60)}</strong>.</p>
+    <h3>Focus by month</h3><ul class="wrapped-chart" aria-label="Focus time by month">${chart}</ul>` : ""}`
+      : '<p>Your 2026 recap will show your completed tasks and focus sessions once you log them.</p>'}
+  </div>`);
+}
+
 let passwordStatus = null;
 function profileView() {
   if (!account) return `${heading("Profile")}<p class="muted">Sign in to view your profile.</p>`;
   const passwordLabel = passwordStatus === false ? "Set a password" : passwordStatus === true ? "Change password" : "Manage password";
   const totalMinutes = sessions.reduce((sum, session) => sum + (Number(session.minutes) || 0), 0);
-  const streak = streakFor(activityFor([], sessions), day);
+  const sessionDays = activityFor([], sessions);
+  const streak = streakFor(sessionDays, day, streakOptions(sessionDays));
+  const freezes = earnedFreezes(streak.best);
   const completedTasks = tasks.filter(task => task.completedDay).length;
   const stats = [
     ["Focus time", timeUsed(totalMinutes * 60), "timer"],
     ["Sessions completed", sessions.length, "play"],
-    ["Current focus streak", `${streak.current} ${streak.current === 1 ? "day" : "days"}`, "flame"],
+    ["Current focus streak", `${streak.current} ${streak.current === 1 ? "day" : "days"}${freezes ? ` · ${freezes} freeze${freezes === 1 ? "" : "s"}` : ""}`, "flame"],
     ["Tasks completed", completedTasks, "check"]
   ];
   return `<div class="profile-dashboard">
@@ -1914,11 +2014,15 @@ function profileView() {
       <div class="profile-edit"><button class="button" data-action="edit-avatar">Edit photo</button>${handleLoaded ? `<button class="button" data-action="edit-handle">${handle ? "Change username" : "Choose username"}</button>` : ""}</div>
     </section>
     <div class="profile-stats" aria-label="Your progress">${stats.map(([label, value, glyph]) => `<section class="card profile-stat">${icon(glyph)}<span>${label}</span><strong>${value}</strong></section>`).join("")}</div>
+    <section class="card wrapped-entry">
+      ${sectionTitle("spark", "2026 Wrapped", "Your year in focus")}
+      <button class="button primary" data-action="open-wrapped" ${achievementReady.tasks && achievementReady.sessions ? "" : "disabled"}>View your recap</button>
+    </section>
     <div class="profile-activity">
       <section class="card profile-grove">
-        ${sectionTitle("spark", "Your grove", window.MobAndroid ? "Completed focus sessions on this device" : "One tree for every completed focus session")}
+        ${sectionTitle("spark", "Your garden", "One tree for every completed focus session")}
         <div class="grove-summary">${gardenTree()}<div><strong>${sessions.length} ${sessions.length === 1 ? "tree" : "trees"}</strong>
-        ${sessions.length ? '<button class="button" data-action="open-grove">View grove</button>' : '<span class="muted">Finish a focus session to plant your first tree.</span>'}</div></div>
+        <button class="button" data-action="open-grove">Visit your garden</button></div></div>
       </section>
       <section class="card profile-week">
         ${sectionTitle("calendar", "Focus heatmap", "Last 13 weeks")}
@@ -1929,7 +2033,7 @@ function profileView() {
     ${achievementView()}
     <section class="card profile-account">
       ${sectionTitle("user", "Account", escape(account.email || ""))}
-      <div class="account-actions"><button class="button" data-action="account-password">${passwordLabel}</button><button class="button" data-action="signout">Log out</button><button class="button danger" data-action="delete-account">Delete account</button></div>
+      <div class="account-actions"><button class="button" data-action="account-password">${passwordLabel}</button><button class="button" data-action="export-json">Export JSON</button><button class="button" data-action="export-tasks-csv">Tasks CSV</button>${!window.MobAndroid ? '<button class="button" data-action="export-flow-csv">Flow CSV</button>' : ""}<button class="button" data-action="signout">Log out</button><button class="button danger" data-action="delete-account">Delete account</button></div>
     </section>
   </div>`;
 }
@@ -2113,7 +2217,7 @@ async function backgroundPhoto(file) {
 
       const data = canvas.toDataURL("image/jpeg", quality);
 
-      if (data.length <= 450_000) return data;
+      if (data.length <= 120_000) return data;
 
     }
 
@@ -2192,17 +2296,13 @@ function watchAccount(user, event) {
   }
   account = user;
   customAvatar = "";
-  if (user && api?.profilePhoto) void api.profilePhoto(user.uid).then(photo => {
-    if (account?.uid !== user.uid || !/^data:image\/jpeg;base64,[a-z0-9+/=]{1,32740}$/i.test(photo||"")) return;
-    if (!customAvatar) { customAvatar = photo; render(); }
-  }).catch(() => {});
   passwordStatus = null;
   if (user && api?.hasPassword) void api.hasPassword().then(value => {
     if (account?.uid !== user.uid) return;
     passwordStatus = value;
     if (route() === "profile") render();
   }).catch(() => {});
-  achievementReady={tasks:false,sessions:Boolean(window.MobAndroid)};
+  achievementReady = { tasks: false, sessions: false };
 
   flow.account(window.MobAndroid ? null : user?.uid, api);
 
@@ -2238,6 +2338,7 @@ function watchAccount(user, event) {
     tasks = guest.tasks;
 
     sessions = guest.sessions;
+    wilts = guest.wilts || [];
 
     timer = read(timerKey(), newTimer(settings));
 
@@ -2252,16 +2353,20 @@ function watchAccount(user, event) {
   }
 
   const uid = user.uid;
+  if (guest.wilts?.length) {
+    save(wiltQueueKey(), { ...read(wiltQueueKey(), {}), ...Object.fromEntries(guest.wilts.map(plant => [plant.id, plant])) });
+    guest = { ...guest, wilts: [] };
+    save("guest", guest);
+  }
 
   if (guest.tasks.length || guest.sessions.length) {
 
     for (const {id,...task} of guest.tasks) cloud(api.put(uid,"tasks",id,task));
 
-    if (!window.MobAndroid) save("session-queue:"+uid,{...read("session-queue:"+uid,{}),...Object.fromEntries(guest.sessions.map(session=>[session.id,session]))});
+    save("session-queue:" + uid, { ...read("session-queue:" + uid, {}), ...Object.fromEntries(guest.sessions.map(session => [session.id, session])) });
 
     if (!read("timer:"+uid,null)) save("timer:"+uid,read("timer:guest",newTimer(settings)));
 
-    if (window.MobAndroid) save("android-sessions:"+uid,[...read("android-sessions:"+uid,[]),...guest.sessions]);
 
     guest={...guest,tasks:[],sessions:[]}; save("guest",guest);
 
@@ -2269,11 +2374,24 @@ function watchAccount(user, event) {
 
 
 
-  settings = { ...defaults, ...read("android-settings:"+uid,{}), ...devicePreferences() };
+  settings = { ...defaults, ...devicePreferences() };
 
   tasks = [];
 
-  sessions = window.MobAndroid ? read("android-sessions:"+uid,[]) : [];
+  if (window.MobAndroid) {
+    const legacyKey = "android-sessions:" + uid;
+    const legacy = read(legacyKey, []);
+    if (legacy.length) {
+      const androidDeviceId = read("social-device", "");
+      save(queueKey(), { ...read(queueKey(), {}), ...Object.fromEntries(legacy.map(session =>
+        [session.id, { ...session, androidDeviceId }]
+      )) });
+      const queued = read(queueKey(), {});
+      if (legacy.every(session => queued[session.id])) localStorage.removeItem("mob:" + legacyKey);
+    }
+  }
+  sessions = Object.values(read(queueKey(), {}));
+  wilts = Object.values(read(wiltQueueKey(), {}));
 
   timer = read(timerKey(), newTimer(settings));
 
@@ -2281,13 +2399,15 @@ function watchAccount(user, event) {
 
   let profileLoaded = false;
 
-  void api.handle().then(value => {
+  const stopIdentity = api.watchIdentity(uid, ({ username, photo }) => {
 
     if (account?.uid !== uid) return;
 
-    handle = value;
+    handle = username;
+    customAvatar = /^data:image\/jpeg;base64,[a-z0-9+/=]{1,32740}$/i.test(photo || "") ? photo : "";
 
     handleLoaded = true;
+    handleLoadFailed = false;
 
     render();
     maybeConnectBrowser();
@@ -2302,11 +2422,11 @@ function watchAccount(user, event) {
 
     }
 
-    if (window.MobAndroid || route() === "social") void refreshLeaderboard();
+    if (route() === "social") void refreshLeaderboard();
 
     void refreshYouTubeBudget();
 
-  }).catch(error => {
+  }, error => {
 
     if (account?.uid !== uid) return;
 
@@ -2320,8 +2440,9 @@ function watchAccount(user, event) {
   });
 
   subscriptions = [
+    stopIdentity,
 
-    ...(window.MobAndroid ? [] : [api.watchSettings(uid, data => {
+    api.watchSettings(uid, data => {
 
       if (account?.uid !== uid) return;
 
@@ -2334,11 +2455,11 @@ function watchAccount(user, event) {
         if (Object.keys(incoming).length) save("device-preferences", { ...preferences, ...incoming });
       }
       if(focusSound?.playing){
-        if(soundSettings().preset!==previousAudio.preset){focusSound.stop();toast("Sound preferences updated. Press Play to listen.");}
+        if(soundSettings().preset!==previousAudio.preset || soundSettings().minutes!==previousAudio.minutes){focusSound.stop();toast("Sound preferences updated. Press Play to listen.");}
         else focusSound.setVolume(soundSettings().volume);
       }
 
-      if (validCloudTimer(data?.activeTimer) && data.activeTimer.updatedAt > (timer.updatedAt || 0)) {
+      if (!window.MobAndroid && validCloudTimer(data?.activeTimer) && data.activeTimer.updatedAt > (timer.updatedAt || 0)) {
 
         setTimer(data.activeTimer, false, false);
 
@@ -2363,7 +2484,7 @@ function watchAccount(user, event) {
 
       profileLoaded = true;
 
-    }, () => toast("Profile sync unavailable. Check the Supabase schema."))]),
+    }, () => toast("Profile sync unavailable. Try again when connected.")),
 
     api.watchList(uid, "tasks", result => {
 
@@ -2378,7 +2499,7 @@ function watchAccount(user, event) {
 
     }, () => toast("Task sync unavailable. Check the Supabase schema.")),
 
-    ...(window.MobAndroid ? [] : [api.watchList(uid, "sessions", result => {
+    api.watchList(uid, "sessions", result => {
 
       if (account?.uid !== uid) return;
 
@@ -2387,17 +2508,24 @@ function watchAccount(user, event) {
 
       const syncedIds = new Set(result.map(session => session.id));
 
-      sessions = [...result, ...pending.filter(session => !syncedIds.has(session.id))];
+      const localIds = new Set(sessions.map(session => session.id));
+      sessions = [...result, ...sessions.filter(session => !syncedIds.has(session.id)),
+        ...pending.filter(session => !syncedIds.has(session.id) && !localIds.has(session.id))];
 
       render();
 
-      void syncSessions();
-
-    }, () => toast("Focus history sync unavailable. Check the Supabase schema."))])
+    }, () => toast("Focus history sync unavailable. Try again when connected.")),
+    api.watchList(uid, "wilts", result => {
+      if (account?.uid !== uid) return;
+      const plants = new Map([...result, ...wilts].map(plant => [plant.id, plant]));
+      wilts = [...plants.values()];
+      render();
+    }, () => {})
 
   ];
 
   if (event === "PASSWORD_RECOVERY") recoveryDialog();
+  void syncSessions();
   if (route() === "social") void refreshLeaderboard();
   maybeConnectBrowser();
 
@@ -2441,9 +2569,7 @@ function changeMonth(delta) {
 
   date.setMonth(date.getMonth() + delta);
 
-  month = dayKey(date);
-
-  render();
+  actions["calendar-day"](dayKey(date));
 
 }
 
@@ -2456,6 +2582,7 @@ function toggleMobileMenu(open = !document.body.classList.contains("mobile-menu-
 
 const actions = {
   "open-grove": openGrove,
+  "open-wrapped": openWrapped,
   "edit-avatar": () => modal("profile-photo", "Profile photo", `<form id="profile-photo-form" class="dialog-body"><label class="field">Choose a square photo<input name="photo" type="file" accept="image/*" required></label><div class="form-actions">${customAvatar ? '<button class="button" type="button" data-action="remove-avatar">Remove photo</button>' : ""}<button class="button primary" type="submit">Save photo</button></div><p class="error" role="alert"></p></form>`),
   "remove-avatar": async () => {
     const uid = account?.uid;
@@ -2466,17 +2593,34 @@ const actions = {
   "edit-handle": () => modal("profile-username", handle ? "Change username" : "Choose username", `<form id="profile-username-form" class="dialog-body"><label class="field">Username<input name="username" required minlength="3" maxlength="24" value="${escape(handle)}" autocomplete="username"></label><p>Use 3–24 letters, numbers, or hyphens. Your new username also changes your leaderboard name.</p><button class="button primary" type="submit">Save username</button><p class="error" role="alert"></p></form>`),
 
   "flow-range": key => flow.setRange(key),
+  "flow-tz": () => flow.toggleTimeZone(),
+  "export-json": () => {
+    const { localRows } = flow.exportData();
+    const json = buildExportJson({ account, settings, tasks, sessions, flowRows: localRows, taskMeta: readAllTaskMeta(read, scope()) });
+    downloadText(`mob-backup-${day}.json`, json, "application/json;charset=utf-8");
+    toast("Backup exported");
+  },
+  "export-tasks-csv": () => {
+    downloadText(`mob-tasks-${day}.csv`, buildTasksCsv(tasks, focusByTask(sessions)), "text/csv;charset=utf-8");
+    toast("Tasks CSV exported");
+  },
+  "export-flow-csv": () => {
+    const { items } = flow.exportData();
+    downloadText(`mob-flow-${day}.csv`, buildFlowCsv(items), "text/csv;charset=utf-8");
+    toast("Flow CSV exported");
+  },
+  "subtask-add": () => {
+    const input = $("#subtask-input");
+    const text = input?.value.trim() || "";
+    if (!text) return;
+    draftSubtasks = cleanSubtasks([...draftSubtasks, { id: id(), text, done: false }]);
+    input.value = "";
+    renderDraftSubtasks();
+    input.focus();
+  },
   "mobile-menu": () => toggleMobileMenu(),
   "sound-toggle": toggleFocusSound,
-  "sound-preset": async preset=>{
-    if(soundBusy || !soundPresets.some(([id])=>id===preset))return;
-    const wasPlaying=focusSound?.playing;
-    saveSettings({focusAudio:{...soundSettings(),preset}});
-    if(wasPlaying){soundBusy=true;try{await focusSound.play(preset,soundSettings().volume,soundMinutes);}catch(error){toast(error.message);}finally{soundBusy=false;}}
-    render();
-  },
-
-  "task-new": key => taskDialog("", key || (route() === "calendar" ? selectedDay : day)),
+  "task-new": key => { if (!window.MobAndroid) taskDialog("", key || (route() === "tasks" ? selectedDay : day)); },
 
   "task-edit": key => taskDialog(key),
 
@@ -2489,6 +2633,23 @@ const actions = {
     const completedDay = task.completedDay ? "" : day;
 
     saveTask({ ...task, completedDay });
+
+    if (completedDay) {
+      const meta = taskMetaFor(task);
+      if (meta.recurrence) {
+        const nextDate = nextRecurrenceDate(task.date, meta.recurrence, day);
+        if (nextDate) {
+          const nextId = id();
+          const remindAt = task.time ? new Date(`${nextDate}T${task.time}:00`).toISOString() : "";
+          const resetSubtasks = meta.subtasks.map(step => ({ ...step, id: id(), done: false }));
+          setTaskMeta(read, save, scope(), nextId, { recurrence: meta.recurrence, subtasks: resetSubtasks });
+          setTaskMeta(read, save, scope(), task.id, { recurrence: "", subtasks: meta.subtasks });
+          saveTask({ ...task, recurrence: "", subtasks: meta.subtasks, completedDay });
+          saveTask({ ...task, id: nextId, date: nextDate, remindAt, completedDay: "", recurrence: meta.recurrence, subtasks: resetSubtasks, createdAt: Date.now() });
+          toast("Next occurrence scheduled for " + nextDate);
+        }
+      }
+    }
 
   },
 
@@ -2504,27 +2665,26 @@ const actions = {
 
   "task-delete": key => { deleteTask(key); closeDialog(); },
 
-  "task-filter": key => { taskFilter = key; render(); },
-
-  "calendar-day": key => { selectedDay = key; month = key.slice(0,7) + "-01"; render(); },
+  "calendar-day": key => { showUndatedTasks = false; selectedDay = key; month = key.slice(0,7) + "-01"; render(); },
 
   "month-prev": () => changeMonth(-1),
 
   "month-next": () => changeMonth(1),
 
-  "month-today": () => { selectedDay = day; month = day.slice(0,7) + "-01"; render(); },
+  "month-today": () => actions["calendar-day"](day),
+  "undated": () => { showUndatedTasks = !showUndatedTasks; render(); },
 
   "timer-toggle": () => {
 
     tick();
 
-    if (timer.endsAt) setTimer({ ...timer, remaining: timerRemaining(timer), endsAt: null });
+    if (timer.endsAt) setTimer({ ...timer, remaining: timerRemaining(timer), endsAt: null, pausedAt: Date.now() });
 
     else {
 
       unlockAudio();
 
-      setTimer({ ...timer, endsAt: Date.now() + timer.remaining, id: timer.id || id() });
+      setTimer({ ...timer, endsAt: Date.now() + timer.remaining, id: timer.id || id(), pausedAt: null });
 
     }
 
@@ -2581,7 +2741,8 @@ const actions = {
   "fullscreen": fullScreen,
 
   "spotify-player": () => {
-    spotifyOpen = !spotifyOpen;
+    if (document.body.classList.contains("focus-expanded")) expandedSpotifyOpen = !expandedSpotifyOpen;
+    else spotifyOpen = !spotifyOpen;
     render();
   },
 
@@ -2706,6 +2867,14 @@ const actions = {
 
 document.addEventListener("click", event => {
 
+  const removeBtn = event.target.closest("[data-subtask-remove]");
+  if (removeBtn) {
+    const idx = Number(removeBtn.dataset.subtaskRemove);
+    draftSubtasks = draftSubtasks.filter((_, i) => i !== idx);
+    renderDraftSubtasks();
+    return;
+  }
+
   const button = event.target.closest("[data-action]");
 
   if (button && Object.hasOwn(actions, button.dataset.action)) {
@@ -2719,6 +2888,12 @@ document.addEventListener("click", event => {
 
 
 document.addEventListener("change", event => {
+
+  if (event.target.dataset?.subtaskToggle !== undefined) {
+    const idx = Number(event.target.dataset.subtaskToggle);
+    if (draftSubtasks[idx]) draftSubtasks[idx] = { ...draftSubtasks[idx], done: event.target.checked };
+    return;
+  }
 
   if (event.target.id === "focus-task") setTimer({ ...timer, taskId: event.target.value });
 
@@ -2773,26 +2948,6 @@ document.addEventListener("change", event => {
 
 
 
-document.addEventListener("input", event => {
-
-  if (event.target.id === "task-search") {
-
-    taskSearch = event.target.value;
-
-    const search = taskSearch.toLocaleLowerCase().trim();
-
-    const list = tasks.filter(task => (taskFilter === "all" || Boolean(task.completedDay) === (taskFilter === "completed"))
-
-      && (task.title + " " + task.project).toLocaleLowerCase().includes(search));
-
-    $("#view .task-list").innerHTML = taskRows(list, "No tasks match this view.");
-
-  }
-
-});
-
-
-
 document.addEventListener("submit", async event => {
 
   const form = event.target;
@@ -2801,7 +2956,18 @@ document.addEventListener("submit", async event => {
 
   const values = new FormData(form);
 
-  if (form.id === "delete-account-form" && account) {
+  if (form.id === "sound-form") {
+    const preset = values.get("preset");
+    const minutes = Number(values.get("minutes"));
+    const volume = Number(values.get("volume")) / 100;
+    if (!soundPresets.some(([key]) => key === preset) || ![0, 25, 60].includes(minutes) || volume < 0 || volume > 1 || !Number.isFinite(volume)) return;
+    const previous = soundSettings();
+    if (preset !== previous.preset || minutes !== previous.minutes) focusSound?.stop();
+    else focusSound?.setVolume(volume);
+    refreshSettingsView = true;
+    saveSettings({ focusAudio: { preset, minutes, volume } });
+    toast("Sound preferences saved");
+  } else if (form.id === "delete-account-form" && account) {
 
     if (values.get("confirmation") !== "DELETE") { formError(form, "Type DELETE to confirm."); return; }
 
@@ -2817,7 +2983,7 @@ document.addEventListener("submit", async event => {
 
     flow.forget(uid);
 
-    for (const key of ["timer:", "timer-pending:", "session-queue:", "permissions:","settings-queue:","profile-cache:"])
+    for (const key of ["timer:", "timer-pending:", "session-queue:", "sessions-cache:", "android-sessions:", "wilt-queue:", "wilts-cache:", "permissions:", "settings-queue:", "profile-cache:", "wallpaper-cache:", "identity-cache:", "tasks-cache:"])
 
       localStorage.removeItem("mob:" + key + uid);
 
@@ -2873,7 +3039,12 @@ document.addEventListener("submit", async event => {
 
     const remindAt = date && time ? (previous?.date === date && previous?.time === time && previous.remindAt || new Date(`${date}T${time}:00`).toISOString()) : "";
 
-    const task = { ...previous, id: key || id(), title, date, time, remindAt, project: values.get("project").trim(), priority: values.get("priority"), completedDay: previous?.completedDay || "", createdAt: previous?.createdAt || Date.now() };
+    const taskId = key || id();
+    const pendingStep = $("#subtask-input")?.value.trim();
+    const finalSubtasks = cleanSubtasks(pendingStep ? [...draftSubtasks, { id: id(), text: pendingStep, done: false }] : draftSubtasks);
+    const recurrence = String(values.get("recurrence") || "");
+    const task = { ...previous, id: taskId, title, date, time, remindAt, project: values.get("project").trim(), priority: values.get("priority"), recurrence, subtasks: finalSubtasks, completedDay: previous?.completedDay || "", createdAt: previous?.createdAt || Date.now() };
+    setTaskMeta(read, save, scope(), taskId, { recurrence, subtasks: finalSubtasks });
 
     saveTask(task);
 
@@ -2923,6 +3094,9 @@ document.addEventListener("submit", async event => {
     const changes = Object.fromEntries(["focus", "short", "long", "interval", "focusGoal"].map(key => [key, Number(values.get(key))]));
 
     for (const name of ["autoBreak", "autoFocus", "sound", "motion"]) changes[name] = values.has(name);
+    const restDays = values.getAll("restDays").map(Number).filter(n => Number.isInteger(n) && n >= 0 && n < 7);
+    changes.restDays = restDays;
+    save("streak-rest:" + scope(), restDays);
 
     clipOverride = undefined;
     refreshSettingsView = true;
@@ -3134,7 +3308,7 @@ window.addEventListener("hashchange", () => {
 
     document.body.classList.remove("focus-expanded");
 
-    if (document.fullscreenElement === $("#focus-stage") && document.fullscreenElement) void document.exitFullscreen();
+    if (document.fullscreenElement && document.fullscreenElement === $("#focus-layout")) void document.exitFullscreen();
 
   }
 
@@ -3145,7 +3319,7 @@ window.addEventListener("hashchange", () => {
   toggleMobileMenu(false);
   if (route() === "tasks" && searchAfterNavigation) {
     searchAfterNavigation = false;
-    $("#task-search")?.focus();
+    $(".calendar-day.selected")?.focus();
   }
   window.scrollTo(0, 0);
 
@@ -3159,7 +3333,7 @@ document.addEventListener("keydown", event => {
   const key = event.key.toLowerCase();
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && key === "k") {
     event.preventDefault();
-    if (route() === "tasks") $("#task-search")?.focus();
+    if (route() === "tasks") $(".calendar-day.selected")?.focus();
     else { searchAfterNavigation = true; location.hash = "tasks"; }
     return;
   }
@@ -3243,9 +3417,11 @@ tick();
 
 setInterval(tick, 400);
 setTimeout(maybeOnboard,700);
-setInterval(()=>{if(window.MobAndroid&&!document.hidden)void refreshLeaderboard();},300_000);
-window.addEventListener("online",()=>{if(window.MobAndroid)void refreshLeaderboard();});
-document.addEventListener("visibilitychange",()=>{if(!document.hidden&&window.MobAndroid)void refreshLeaderboard();});
+setInterval(() => {
+  if (document.hidden) return;
+  if (window.MobAndroid) void syncSessions();
+  if (route() === "social") void refreshLeaderboard();
+}, 300_000);
 
 async function refreshDesktopTracking() {
 
@@ -3267,7 +3443,7 @@ setInterval(() => { void refreshYouTubeBudget(); void flow.sync(); }, 300_000);
 
 window.addEventListener("hashchange", refreshYouTubeBudget);
 
-setInterval(() => { if (!document.hidden) { void syncSessions(); void syncTimer(); } }, 60_000);
+setInterval(() => { if (!document.hidden && !window.MobAndroid) { void syncSessions(); void syncTimer(); } }, 60_000);
 
 window.addEventListener("online", () => { void flow.sync(); void syncSessions(); void syncTimer(); });
 
@@ -3415,14 +3591,8 @@ document.addEventListener("keydown", event => {
 });
 window.addEventListener("hashchange", closeContextMenu);
 window.addEventListener("resize", closeContextMenu);
-
 document.addEventListener("input", event => {
-  if (event.target.id === "sound-volume") focusSound?.setVolume(Number(event.target.value) / 100);
-});
-document.addEventListener("change", event => {
-  if (event.target.id === "sound-duration") {
-    soundMinutes = Number(event.target.value) === 60 ? 60 : 25;
-    save("sound-minutes", soundMinutes);
+  if (event.target.form?.id === "sound-form" && event.target.name === "volume") {
+    $("#sound-volume-value").textContent = `${event.target.value}%`;
   }
-  if (event.target.id === "sound-volume") saveSettings({ focusAudio: { ...soundSettings(), volume: Number(event.target.value) / 100 } });
 });

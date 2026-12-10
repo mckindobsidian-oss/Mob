@@ -5,13 +5,17 @@ const { join, extname } = require("node:path");
 const { spawn } = require("node:child_process");
 const { createInterface } = require("node:readline");
 
+const appId = "com.northdesigner.mob";
+app.setName("Mob");
+if (process.platform === "win32") app.setAppUserModelId(appId);
+
 const verification=process.argv.includes('--mob-verification');
 const portArgument=process.argv.find(value=>value.startsWith('--mob-verification-port='));
 const portCandidate=Number(portArgument?.split('=')[1]);
-const localPort=verification&&Number.isInteger(portCandidate)&&portCandidate>=1024&&portCandidate<=65535?portCandidate:43172;
+let localPort=verification&&Number.isInteger(portCandidate)&&portCandidate>=1024&&portCandidate<=65535?portCandidate:43172;
 const profileArgument=process.argv.find(value=>value.startsWith('--user-data-dir='));
 if(verification&&profileArgument)app.setPath('userData',profileArgument.slice('--user-data-dir='.length));
-const origin = 'http://127.0.0.1:'+localPort;
+let origin = 'http://127.0.0.1:'+localPort;
 const project = "https://xrvqyraafmwpfenysmfo.supabase.co";
 const assets = existsSync(join(__dirname, "web")) ? join(__dirname, "web") : join(__dirname, "../../dist");
 const contentTypes = {
@@ -27,9 +31,12 @@ function external(value) {
 function run() {
   window = new BrowserWindow({
     title: "Mob", width: 1280, height: 840, minWidth: 360, minHeight: 500, autoHideMenuBar: true,
-    icon: join(assets, "icon-192.png"),
+    icon: join(__dirname, "mob.ico"),
     webPreferences: { preload: join(__dirname, "preload.cjs"), contextIsolation: true, sandbox: true, backgroundThrottling: false }
   });
+  if (process.platform === "win32") {
+    window.setAppDetails({ appId, appIconPath: join(__dirname, "mob.ico"), relaunchDisplayName: "Mob" });
+  }
   window.webContents.on("will-navigate", (event, url) => {
     if (new URL(url).origin !== origin) { event.preventDefault(); external(url); }
   });
@@ -51,6 +58,9 @@ function run() {
     const url = new URL(value);
     if (event.sender !== window.webContents || new URL(event.senderFrame.url).origin !== origin ||
         url.origin !== project || url.pathname !== "/auth/v1/authorize") throw new Error("Unexpected sign-in URL");
+    if (localPort !== 43172 && !verification) {
+      throw new Error("Port 43172 is busy, so Google redirect cannot return to Mob. Close the app using port 43172 or sign in with email/username.");
+    }
     waiting = true;
     await shell.openExternal(url.href);
   });
@@ -137,7 +147,18 @@ else {
       });
       stream.on("error", () => { if (!response.headersSent) response.writeHead(404); response.end(); });
     });
-    server.once("error", error => { dialog.showErrorBox("Mob could not start", error.message); app.quit(); });
+    server.once("error", error => {
+      if (error.code === "EADDRINUSE" && !verification && localPort === 43172) {
+        server.listen(0, "127.0.0.1", () => {
+          localPort = server.address().port;
+          origin = "http://127.0.0.1:" + localPort;
+          run();
+        });
+        return;
+      }
+      dialog.showErrorBox("Mob could not start", error.message);
+      app.quit();
+    });
     server.listen(localPort, "127.0.0.1", run);
   });
   app.on("window-all-closed", () => app.quit());

@@ -24,4 +24,26 @@ const other=await sync(5);assert.equal(other.rows.find(r=>r.username==='other').
 await assert.rejects(db.query('select * from mob_internal.android_focus_scores'),/permission denied/);
 await db.query('update public.mob_settings set share_score=false where user_id=$1',[b]);assert.equal((await sync(10)).rows.some(r=>r.username==='other'),false);
 await assert.rejects(sync(-1),/Invalid score/);
-await db.close();console.log('Android social opt-in, mixed-client score, retry/reconnect, account isolation and private-table permissions passed.');
+await db.exec('reset role');
+for (const file of ['supabase/profile-edit.sql','supabase/migrations/20261210161419_mob_account_focus_sync.sql','supabase/migrations/20261210161734_mob_garden_wilts.sql']) {
+  await db.exec(await readFile(file,'utf8'));
+}
+await db.exec('set role authenticated');
+await db.query("select set_config('request.jwt.claim.sub',$1,false)",[a]);
+const sessionId = '00000000-0000-4000-8000-000000000004';
+await db.query('insert into public.mob_focus_sessions(user_id,id,day,minutes,android_device_id) values($1,$2,current_date,25,$3)',[a,sessionId,d]);
+await db.query('insert into public.mob_focus_sessions(user_id,id,day,minutes,android_device_id) values($1,$2,current_date,25,$3) on conflict do nothing',[a,sessionId,d]);
+assert.equal((await sync(30)).rows.find(row => row.username === 'owner').minutes, 40, 'Migrated sessions must replace their contribution to the legacy total');
+await db.query("insert into public.mob_profile_photos(user_id,photo) values ($1,'data:image/jpeg;base64,YQ==')",[a]);
+const identity = async () => (await db.query('select public.mob_profile_identity() as value')).rows[0].value;
+assert.equal((await identity()).username, 'owner');
+assert.match((await identity()).photo_etag, /^[a-f0-9]{32}$/);
+await db.query('insert into public.mob_garden_wilts(id,day) values($1,current_date) on conflict do nothing',[sessionId]);
+await db.query('insert into public.mob_garden_wilts(id,day) values($1,current_date) on conflict do nothing',[sessionId]);
+assert.equal((await db.query('select id from public.mob_garden_wilts')).rows.length,1);
+await db.query("select set_config('request.jwt.claim.sub',$1,false)",[b]);
+assert.deepEqual(await identity(), { username: 'other', photo_etag: '' });
+await assert.rejects(db.query('insert into public.mob_focus_sessions(user_id,id,day,minutes) values($1,gen_random_uuid(),current_date,5)',[a]),/row-level security/);
+assert.equal((await db.query('select id from public.mob_garden_wilts')).rows.length,0);
+await assert.rejects(db.query('insert into public.mob_garden_wilts(user_id,id,day) values($1,$2,current_date)',[a,sessionId]),/row-level security/);
+await db.close();console.log('Android history migration, counter deduplication, opt-in and account isolation passed.');

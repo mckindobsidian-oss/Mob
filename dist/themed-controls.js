@@ -19,7 +19,7 @@ export function installThemedControls(root=document) {
     if(input.classList.contains('mob-native-control'))return;
     const label=input.getAttribute('aria-label') || input.closest('label')?.childNodes[0]?.textContent?.trim() || 'Choose an option';
     const {button,panel}=popup(input,label);
-    const commit=value=>{input.value=value;input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true}));close();button.focus();};
+    const commit=value=>{close();input.value=value;button.focus();input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true}));};
     if(input.tagName==='SELECT') {
       panel.setAttribute('role','listbox');panel.setAttribute('aria-label',label);button.setAttribute('aria-haspopup','listbox');
       const draw=()=>{button.textContent=input.selectedOptions[0]?.textContent || 'Choose';panel.replaceChildren();
@@ -46,10 +46,70 @@ export function installThemedControls(root=document) {
       };input.addEventListener('change',draw);draw();
     } else {
       button.setAttribute('aria-haspopup','dialog');panel.setAttribute('role','dialog');panel.setAttribute('aria-label','Choose reminder time');
-      const draw=()=>{button.textContent=input.value || 'No reminder';};draw();input.addEventListener('change',draw);
-      panel.innerHTML='<span class="picker-time-fields"><label>Hour<input aria-label="Hour" type="number" min="0" max="23"></label><label>Minute<input aria-label="Minute" type="number" min="0" max="59"></label></span><button type="button">Set time</button><button type="button">No reminder</button>';
-      const fields=panel.querySelectorAll('input');fields[0].value=input.value.slice(0,2)||'09';fields[1].value=input.value.slice(3)||'00';
-      const buttons=panel.querySelectorAll('button');buttons[0].onclick=()=>{if([...fields].every(f=>f.checkValidity()&&f.value!==''))commit([...fields].map(f=>String(Number(f.value)).padStart(2,'0')).join(':'));};buttons[1].onclick=()=>commit('');
+      panel.classList.add('clock-panel');
+      panel.innerHTML=`<span class="picker-time-fields">
+        <label>Hour<input form="mob-clock-controls" aria-label="Hour" type="number" min="1" max="12" required></label>
+        <label>Minute<input form="mob-clock-controls" aria-label="Minute" type="number" min="0" max="59" required></label>
+      </span><span class="clock-period" role="group" aria-label="Time of day"><button type="button">AM</button><button type="button">PM</button></span>
+      <span class="clock-modes" role="group" aria-label="Clock dial"><button type="button">Hours</button><button type="button">Minutes</button></span>
+      <span class="clock-face" role="group" aria-label="Clock face"></span>
+      <span class="clock-actions"><button type="button">No reminder</button><button type="button">Set time</button></span>`;
+      const [hour, minute] = panel.querySelectorAll('input');
+      const [am, pm, hours, minutes, clear, set] = panel.querySelectorAll('button');
+      const face = panel.querySelector('.clock-face');
+      const pad = value => String(value).padStart(2, '0');
+      let minuteMode = false;
+      let afternoon = false;
+      function drawDial() {
+        const selected = minuteMode ? Number(minute.value) / 5 : Number(hour.value) % 12;
+        hours.setAttribute('aria-pressed', String(!minuteMode));
+        minutes.setAttribute('aria-pressed', String(minuteMode));
+        am.setAttribute('aria-pressed', String(!afternoon));
+        pm.setAttribute('aria-pressed', String(afternoon));
+        face.style.setProperty('--hand-angle', `${selected * 30}deg`);
+        face.replaceChildren();
+        for (let index = 0; index < 12; index++) {
+          const angle = index * Math.PI / 6;
+          const mark = document.createElement('button');
+          const value = minuteMode ? index * 5 : index || 12;
+          mark.type = 'button';
+          mark.textContent = minuteMode ? pad(value) : value;
+          mark.setAttribute('aria-label', `${value} ${minuteMode ? "minutes" : "hours"}`);
+          mark.setAttribute('aria-pressed', String(index === selected));
+          mark.style.left = `${50 + 38 * Math.sin(angle)}%`;
+          mark.style.top = `${50 - 38 * Math.cos(angle)}%`;
+          mark.onclick = () => {
+            if (minuteMode) minute.value = pad(value);
+            else { hour.value = value; minuteMode = true; }
+            drawDial();
+            (minuteMode ? minutes : hours).focus();
+          };
+          face.append(mark);
+        }
+      }
+      function reset() {
+        const [h, m] = (input.value || '09:00').split(':').map(Number);
+        hour.value = h % 12 || 12;
+        minute.value = pad(m);
+        afternoon = h >= 12;
+        minuteMode = false;
+        button.textContent = input.value ? `${hour.value}:${pad(m)} ${afternoon ? 'PM' : 'AM'}` : 'No reminder';
+        drawDial();
+      }
+      am.onclick = () => { afternoon = false; drawDial(); };
+      pm.onclick = () => { afternoon = true; drawDial(); };
+      hours.onclick = () => { minuteMode = false; drawDial(); };
+      minutes.onclick = () => { minuteMode = true; drawDial(); };
+      hour.oninput = minute.oninput = drawDial;
+      clear.onclick = () => commit('');
+      set.onclick = () => {
+        if (hour.reportValidity() && minute.reportValidity()) {
+          commit(`${pad(Number(hour.value) % 12 + (afternoon ? 12 : 0))}:${pad(Number(minute.value))}`);
+        }
+      };
+      button.addEventListener('click', () => { if (!panel.hidden) reset(); });
+      input.addEventListener('change', reset);
+      reset();
     }
     panel.addEventListener('keydown',event=>{if(['ArrowDown','ArrowUp','Home','End'].includes(event.key)){
       const items=[...panel.querySelectorAll('button:not(:disabled),input')];const at=items.indexOf(document.activeElement);

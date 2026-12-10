@@ -7,5 +7,7 @@ node_modules/
 !.env.example
 *.zip
 .mob-build/
+/supabase/.temp/
+/branding-site/
 *.apk
 *.exe

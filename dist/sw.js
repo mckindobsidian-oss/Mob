@@ -1,9 +1,11 @@
-const CACHE = "mob-shell-v22";
+const CACHE = "mob-shell-v26";
 const FILES = [
   "./", "./index.html", "./style.css", "./app.js", "./core.js",
-  "./usage-rules.js", "./flow-controls.js", "./focus-audio.js", "./themed-controls.js", "./mob-platform.js", "./flow.js", "./settings-queue.js", "./supabase.js", "./supabase-config.js", "./focus-lake.jpg", "./focus-coast.jpg",
-  "./theme-init.js", "./loading.js", "./privacy.html", "./terms.html", "./metiq-credits.html",
-  "./icon.svg", "./mob-favicon.png", "./icon-192.png", "./manifest.webmanifest"
+  "./usage-rules.js", "./flow-controls.js", "./focus-audio.js", "./themed-controls.js", "./mob-platform.js", "./flow.js", "./settings-queue.js", "./supabase.js", "./supabase-config.js",
+  "./task-extras.js", "./export-data.js",
+  "./focus-lake.jpg", "./focus-coast.jpg", "./focus-shore.jpg",
+  "./theme-init.js", "./loading.js", "./privacy.html", "./terms.html", "./metiq-credits.html", "./metiq-license.txt",
+  "./icon.svg", "./mob-favicon.png", "./icon-192.png", "./icon-512.png", "./icon-maskable.png", "./manifest.webmanifest"
 ];
 
 self.addEventListener("install", event => {
@@ -18,6 +20,17 @@ self.addEventListener("fetch", event => {
   const request = event.request;
   if (request.method !== "GET" || new URL(request.url).origin !== self.location.origin) return;
   if (request.headers.has("range") || new URL(request.url).pathname.endsWith(".mp4")) return;
+  if (/\/focus-(?:rain|drips)\.ogg$/.test(new URL(request.url).pathname)) {
+    event.respondWith((async () => {
+      const cache = await caches.open(CACHE);
+      const saved = await cache.match(request);
+      if (saved) return saved;
+      const response = await fetch(request);
+      if (response.ok) await cache.put(request, response.clone());
+      return response;
+    })());
+    return;
+  }
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);
     try {

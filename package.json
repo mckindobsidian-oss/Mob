@@ -1,0 +1,13 @@
+{
+  "name": "mob-platform",
+  "version": "1.5.10",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node dev-server.mjs",
+    "test": "node check.mjs && node check-usage-rules.mjs && node check-flow-live-merge.mjs && node check-task-migration.mjs && node check-task-queue.mjs && node check-new-features.mjs",
+    "test:sql": "node check-flow-sql.mjs && node check-android-social.mjs",
+    "build:windows": "powershell -ExecutionPolicy Bypass -File clients/windows/package.ps1",
+    "build:installer": "powershell -ExecutionPolicy Bypass -File clients/windows/installer.ps1"
+  }
+}

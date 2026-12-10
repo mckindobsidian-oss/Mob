@@ -1,57 +1,47 @@
 export const soundPresets = [
-  ["brown", "Brown noise"],
-  ["pink", "Pink noise"],
-  ["white", "White noise"],
-  ["grey", "Grey noise"],
-  ["crickets", "Night crickets"],
-  ["train", "Passing train"],
-  ["binaural-10", "Binaural · 10 Hz"],
-  ["binaural-16", "Binaural · 16 Hz"]
+  ["rain", "Rain outside"],
+  ["drips", "After the rain"]
 ];
 
-// Loop decoded samples rather than restarting a media element at the file boundary.
 export function createFocusAudio(onEnd = () => {}) {
-  let context, gain, voice, request = 0, preset = "brown", level = 0.5;
+  let context, gain, voice, request = 0, startedAt = 0;
+  let preset, duration, elapsed = 0;
   const buffers = new Map();
-  function stop() {
+
+  function pause() {
     request++;
     if (!voice) return;
     const current = voice;
+    elapsed += context.currentTime - startedAt;
     voice = null;
     current.onended = null;
-    try { current.stop(); } catch {}
-    current.disconnect();
+    gain.gain.cancelScheduledValues(context.currentTime);
+    gain.gain.setTargetAtTime(0, context.currentTime, .008);
+    current.stop(context.currentTime + .035);
+    current.onended = () => current.disconnect();
   }
+
+  function stop() { pause(); elapsed = 0; }
+
   function setVolume(value) {
-    level = Math.max(0, Math.min(1, Number(value) || 0));
-    if (gain) gain.gain.setTargetAtTime(level, context.currentTime, .025);
+    if (gain && voice) gain.gain.setTargetAtTime(value, context.currentTime, .025);
   }
-  async function load(preset) {
-    if (buffers.has(preset)) return buffers.get(preset);
-    const name = preset.startsWith("binaural-") ? `mob-${preset}` : `metiq-${preset}`;
-    const response = await fetch(new URL(`./${name}.ogg`, import.meta.url));
+
+  async function load(track) {
+    if (buffers.has(track)) return buffers.get(track);
+    const response = await fetch(new URL(`./focus-${track}.ogg`, import.meta.url));
     if (!response.ok) throw new Error("Sound is unavailable.");
-    const decoded = await context.decodeAudioData(await response.arrayBuffer());
-    // Metiq's prepared loop remains a single continuous stream. Blend its seam
-    // across 80 ms, retaining the exact phase of the synthesized binaural tracks.
-    const overlap = preset.startsWith("binaural-") ? 0 : Math.min(Math.round(decoded.sampleRate * .08), Math.floor(decoded.length / 4));
-    const buffer = context.createBuffer(decoded.numberOfChannels, decoded.length - overlap, decoded.sampleRate);
-    for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
-      const samples = decoded.getChannelData(channel);
-      const out = buffer.getChannelData(channel);
-      out.set(samples.subarray(overlap));
-      for (let i = 0; i < overlap; i++) {
-        const at = out.length - overlap + i;
-        const weight = (i + 1) / overlap;
-        out[at] = out[at] * (1 - weight) + samples[i] * weight;
-      }
-    }
-    if (buffers.size >= 3) buffers.delete(buffers.keys().next().value);
-    buffers.set(preset, buffer);
+    const buffer = await context.decodeAudioData(await response.arrayBuffer());
+    buffers.set(track, buffer);
     return buffer;
   }
-  async function play(next = preset, volume = level, minutes = 25) {
-    stop();
+
+  async function play(track = "rain", volume = .5, minutes = 0) {
+    pause();
+    if (!soundPresets.some(([key]) => key === track)) track = "rain";
+    if (track !== preset || minutes !== duration) elapsed = 0;
+    preset = track;
+    duration = minutes;
     const token = request;
     const AudioEngine = globalThis.AudioContext || globalThis.webkitAudioContext;
     if (!AudioEngine) throw new Error("This device does not support focus audio.");
@@ -60,28 +50,27 @@ export function createFocusAudio(onEnd = () => {}) {
       gain = context.createGain();
       gain.connect(context.destination);
     }
-    await context.resume();
-    preset = soundPresets.some(([key]) => key === next) ? next : "brown";
-    const buffer = await load(preset);
+    const [, buffer] = await Promise.all([context.resume(), load(track)]);
     if (token !== request) return;
     const source = context.createBufferSource();
     source.buffer = buffer;
     source.loop = true;
     source.connect(gain);
     voice = source;
-    level = Math.max(0, Math.min(1, Number(volume) || 0));
     source.onended = () => {
       source.disconnect();
       if (voice !== source) return;
       voice = null;
+      elapsed = 0;
       onEnd();
     };
-    const start = context.currentTime;
-    gain.gain.cancelScheduledValues(start);
-    gain.gain.setValueAtTime(0, start);
-    gain.gain.linearRampToValueAtTime(level, start + .035);
-    source.start(start);
-    source.stop(start + (minutes === 60 ? 60 : 25) * 60);
+    startedAt = context.currentTime;
+    gain.gain.cancelScheduledValues(startedAt);
+    gain.gain.setValueAtTime(0, startedAt);
+    gain.gain.linearRampToValueAtTime(volume, startedAt + .04);
+    source.start(startedAt, elapsed % buffer.duration);
+    if (minutes > 0) source.stop(startedAt + Math.max(0, minutes * 60 - elapsed));
   }
-  return { play, stop, setVolume, get playing() { return Boolean(voice); }, get preset() { return preset; } };
+
+  return { play, pause, stop, setVolume, get playing() { return Boolean(voice); } };
 }

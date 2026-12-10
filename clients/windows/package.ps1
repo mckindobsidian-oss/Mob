@@ -11,8 +11,10 @@ if (!(Test-Path -LiteralPath (Join-Path $runtime 'electron.exe'))) {
     if ($LASTEXITCODE -ne 0) { throw 'Unable to download the Electron runtime.' }
 }
 New-Item -ItemType Directory -Force -Path $output | Out-Null
-Copy-Item -Path (Join-Path $runtime '*') -Destination $output -Recurse
-Rename-Item -LiteralPath (Join-Path $output 'electron.exe') -NewName 'Mob.exe'
+Get-ChildItem -LiteralPath $runtime | Where-Object Name -ne 'electron.exe' | Copy-Item -Destination $output -Recurse
+$version = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'package.json') -Raw | ConvertFrom-Json).version
+& node (Join-Path $PSScriptRoot 'brand-executable.mjs') (Join-Path $runtime 'electron.exe') (Join-Path $output 'Mob.exe') (Join-Path $PSScriptRoot 'mob.ico') $version
+if ($LASTEXITCODE -ne 0) { throw 'Unable to apply Mob executable branding.' }
 $resources = Join-Path $output 'resources/app'
 New-Item -ItemType Directory -Path $resources | Out-Null
 Copy-Item -LiteralPath @(

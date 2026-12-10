@@ -32,26 +32,29 @@ export function getConfig() {
   }
 }
 
-const tables = { profile: "mob_settings", tasks: "mob_tasks", sessions: "mob_focus_sessions", usage: "mob_usage" };
+const tables = { profile: "mob_settings", tasks: "mob_tasks", sessions: "mob_focus_sessions", wilts: "mob_garden_wilts", usage: "mob_usage" };
 const fieldMap = {
   profile: {
     username: "username", focus: "focus_minutes", short: "short_minutes", long: "long_minutes", interval: "long_every",
     focusGoal: "focus_goal", autoBreak: "auto_break", autoFocus: "auto_focus", sound: "sound", notifications: "notifications",
     theme: "theme", photo: "photo", onboarded: "onboarded", flowTracking: "flow_tracking", blockShorts: "block_shorts",
     motion: "motion", spotify: "spotify", dailyLimit: "daily_limit_minutes", blockedSites: "blocked_sites",
-    usageRules: "usage_rules", focusAudio: "focus_audio", siteLimits: "site_limits", hideUsage: "flow_hide_usage", hideList: "flow_hide_list", shareScore: "share_score", activeTimer: "timer_state"
+    usageRules: "usage_rules", focusAudio: "focus_audio", siteLimits: "site_limits", hideUsage: "flow_hide_usage", hideList: "flow_hide_list", shareScore: "share_score", activeTimer: "timer_state", restDays: "rest_days"
   },
-  tasks: { id: "id", title: "title", project: "project", priority: "priority", date: "due_date", time: "reminder_time", remindAt: "remind_at", completedDay: "completed_day", createdAt: "created_at" },
-  sessions: { id: "id", day: "day", minutes: "minutes", taskId: "task_id" }
+  tasks: { id: "id", title: "title", project: "project", priority: "priority", date: "due_date", time: "reminder_time", remindAt: "remind_at", completedDay: "completed_day", createdAt: "created_at", recurrence: "recurrence", subtasks: "subtasks" },
+  sessions: { id: "id", day: "day", minutes: "minutes", taskId: "task_id" },
+  wilts: { id: "id", day: "day" }
 };
 const optional = new Set(["due_date", "reminder_time", "remind_at", "completed_day", "task_id"]);
 
 function toRow(type, value) {
-  return Object.fromEntries(Object.entries(value).map(([key, data]) => {
-    const column = fieldMap[type][key];
-    if (column === "created_at") return [column, new Date(data).toISOString()];
-    return [column, optional.has(column) && data === "" ? null : data];
-  }));
+  return Object.fromEntries(Object.entries(value)
+    .filter(([key]) => Object.hasOwn(fieldMap[type], key))
+    .map(([key, data]) => {
+      const column = fieldMap[type][key];
+      if (column === "created_at") return [column, new Date(data).toISOString()];
+      return [column, optional.has(column) && data === "" ? null : data];
+    }));
 }
 function fromRow(type, row) {
   return Object.fromEntries(Object.entries(fieldMap[type]).filter(([, column]) => Object.hasOwn(row, column)).map(([key, column]) => {
@@ -151,10 +154,23 @@ export async function connectSupabase(config) {
     let previous;
     let taskRevision = null;
     let lastRead = 0;
+    const cadence = type === "profile" && !window.MobAndroid ? 30_000 : 300_000;
+    const history = type === "sessions" || type === "wilts";
+    const sessionsKey = `mob:${type}-cache:${uid}`;
+    let cachedSessions = null;
+    if (history) {
+      try {
+        cachedSessions = JSON.parse(localStorage.getItem(sessionsKey) || "null");
+        if (Array.isArray(cachedSessions)) handler(cachedSessions);
+        else cachedSessions = null;
+      } catch { cachedSessions = null; }
+    }
     let photo;
     let photoEtag;
     if (type==="profile") {
       try {
+        const cachedPhoto = JSON.parse(localStorage.getItem("mob:wallpaper-cache:" + uid) || "null");
+        if (cachedPhoto) ({ photo, etag: photoEtag } = cachedPhoto);
         const cached=JSON.parse(localStorage.getItem("mob:profile-cache:"+uid)||"null");
         if (cached) handler({...cached,...settingsQueue(localStorage,uid).values()});
       } catch { /* The first successful read fills the cache. */ }
@@ -162,7 +178,7 @@ export async function connectSupabase(config) {
     const refresh = async (force = false) => {
       if (closed) return;
       if (pending) { again = true; return; }
-      if (force !== true && Date.now() - lastRead < (type === "profile" ? 30_000 : 300_000)) return;
+      if (force !== true && Date.now() - lastRead < cadence) return;
       pending = true;
       lastRead = Date.now();
       try {
@@ -173,21 +189,44 @@ export async function connectSupabase(config) {
           nextTaskRevision=await result(client.rpc("mob_task_revision"));
           if(taskRevision!==null && nextTaskRevision===taskRevision) return;
         }
+        let sessionCount;
+        if (history && cachedSessions) {
+          const response = await client.from(tables[type]).select("id", { count: "exact", head: true }).eq("user_id", uid);
+          if (response.error) throw response.error;
+          sessionCount = response.count;
+          if (sessionCount === cachedSessions.length) return;
+        }
         const columns = type === "profile"
           ? [...Object.values(fieldMap.profile).filter(column => column !== "photo"), "photo_etag"].join(",")
-          : "*";
+          : history ? Object.values(fieldMap[type]).join(",") : "*";
         let query = client.from(tables[type]).select(columns).eq("user_id", uid);
         if (type === "profile") query = query.maybeSingle();
         if (type === "usage") query = query.gte("day", offsetDay(dayKey(), -13));
         let rows;
-        if (type === "tasks" || type === "sessions") {
-          rows = [];
+        if (type === "tasks" || history) {
           query = query.order("id");
-          for (let start = 0; !closed; start += 500) {
-            const page = await result(query.range(start, start + 499));
-            rows.push(...page);
-            if (page.length < 500) break;
+          const readPages = async request => {
+            const collected = [];
+            for (let start = 0; !closed; start += 500) {
+              const page = await result(request.range(start, start + 499));
+              collected.push(...page);
+              if (page.length < 500) break;
+            }
+            return collected;
+          };
+          if (history && cachedSessions && sessionCount > cachedSessions.length) {
+            const recent = await readPages(client.from(tables[type]).select(columns).eq("user_id", uid)
+              .gte("day", offsetDay(dayKey(), -2)).order("id"));
+            const merged = new Map(cachedSessions.map(session => [session.id, session]));
+            for (const row of recent) merged.set(row.id, fromRow(type, row));
+            if (merged.size === sessionCount) {
+              cachedSessions = [...merged.values()];
+              try { localStorage.setItem(sessionsKey, JSON.stringify(cachedSessions)); } catch {}
+              if (!closed) handler(cachedSessions);
+              return;
+            }
           }
+          rows = await readPages(query);
         } else {
           rows = await result(query);
         }
@@ -196,7 +235,11 @@ export async function connectSupabase(config) {
           if (rows.photo_etag !== photoEtag) {
             const updated = await result(client.from(tables.profile).select("photo").eq("user_id", uid)
               .eq("photo_etag", rows.photo_etag).maybeSingle());
-            if (updated) { photo = updated.photo; photoEtag = rows.photo_etag; }
+            if (updated) {
+              photo = updated.photo;
+              photoEtag = rows.photo_etag;
+              try { localStorage.setItem("mob:wallpaper-cache:" + uid, JSON.stringify({ photo, etag: photoEtag })); } catch {}
+            }
           }
           rows.photo = photo || "";
         }
@@ -218,6 +261,10 @@ export async function connectSupabase(config) {
             const tasks=[...merged.values()];
             localStorage.setItem("mob:tasks-cache:"+uid,JSON.stringify(tasks));
             handler(tasks);
+          } else if (history) {
+            cachedSessions = value;
+            try { localStorage.setItem(sessionsKey, JSON.stringify(value)); } catch {}
+            handler(value);
           } else handler(value);
         }
         failed = false;
@@ -231,7 +278,7 @@ export async function connectSupabase(config) {
       }
     };
     listeners.set(type, refresh);
-    const interval = setInterval(() => { if (!document.hidden) void refresh(); }, type === "profile" ? 30_000 : 300_000);
+    const interval = setInterval(() => { if (!document.hidden) void refresh(); }, cadence);
     window.addEventListener("focus", refresh);
     void refresh();
     return () => {
@@ -284,6 +331,61 @@ export async function connectSupabase(config) {
       const row = await result(client.from("mob_profile_photos").select("photo").eq("user_id",uid).maybeSingle());
       return row?.photo || "";
     },
+    watchIdentity(uid, handler, onError) {
+      const key = "mob:identity-cache:" + uid;
+      let saved;
+      try { saved = JSON.parse(localStorage.getItem(key) || "null"); } catch {}
+      if (saved) handler(saved);
+      let closed = false;
+      let busy = false;
+      let lastRead = -Infinity;
+      let supportsIdentity = true;
+      const refresh = async () => {
+        if (closed || busy || document.hidden || Date.now() - lastRead < 300_000) return;
+        busy = true;
+        lastRead = Date.now();
+        try {
+          let state;
+          if (supportsIdentity) {
+            try { state = await result(client.rpc("mob_profile_identity")); }
+            catch (error) {
+              if (error.code !== "PGRST202") throw error;
+              supportsIdentity = false;
+            }
+          }
+          let next;
+          if (state) {
+            const etag = state.photo_etag;
+            if (saved?.username === state.username && saved?.etag === etag) return;
+            const photo = !etag ? "" : etag === saved?.etag ? saved.photo :
+              (await result(client.from("mob_profile_photos").select("photo").eq("user_id", uid).eq("photo_etag", etag).single())).photo;
+            next = { username: state.username, etag, photo };
+          } else {
+            const [handle, photo] = await Promise.all([
+              result(client.from("mob_handles").select("username").eq("user_id", uid).maybeSingle()),
+              result(client.from("mob_profile_photos").select("photo").eq("user_id", uid).maybeSingle())
+            ]);
+            next = { username: handle?.username || "", photo: photo?.photo || "" };
+          }
+          if (closed) return;
+          saved = next;
+          try { localStorage.setItem(key, JSON.stringify(next)); } catch {}
+          handler(next);
+        } catch (error) {
+          if (!closed && !saved) onError(error);
+        } finally {
+          busy = false;
+        }
+      };
+      const interval = setInterval(refresh, 300_000);
+      document.addEventListener("visibilitychange", refresh);
+      void refresh();
+      return () => {
+        closed = true;
+        clearInterval(interval);
+        document.removeEventListener("visibilitychange", refresh);
+      };
+    },
     setProfilePhoto(uid, photo) {
       const photos = client.from("mob_profile_photos");
       return result(photo ? photos.upsert({user_id:uid,photo}) : photos.delete().eq("user_id",uid));
@@ -297,7 +399,9 @@ export async function connectSupabase(config) {
     leaderboard: () => result(client.rpc("mob_leaderboard_photos")),
     androidSocial: (device, minutes) => result(client.rpc("mob_android_social",{device,total_minutes:Math.min(100000000,Math.floor(minutes))})),
     flowSync: (device, generation, batch) => result(client.rpc("mob_flow_sync", { device, generation, batch })),
-    flowSnapshot: (device, usage_range) => result(client.rpc("mob_flow_report", { device, usage_range })),
+    flowSnapshot: (device, usage_range, tzOffset = null) => Number.isInteger(tzOffset)
+      ? result(client.rpc("mob_flow_report_tz", { device, usage_range, tz_offset: tzOffset }))
+      : result(client.rpc("mob_flow_report", { device, usage_range })),
     flowManage: (action, item = null) => result(client.rpc("mob_flow_manage", { action, item })),
     deleteAccount: uid => result(client.rpc("mob_delete_account", {expected_user:uid})),
     async youtubeSeconds(day) {
@@ -322,6 +426,21 @@ export async function connectSupabase(config) {
     logout: () => result(client.auth.signOut({ scope: "local" })),
     watchSettings: (uid, handler, onError) => watch(uid, "profile", handler, onError),
     watchList: watch,
+    async putWilts(uid, plants) {
+      if (activeUid !== uid) throw new Error("Account changed.");
+      const rows = plants.map(plant => ({ user_id: uid, ...toRow("wilts", plant) }));
+      await result(client.from(tables.wilts).upsert(rows, { onConflict: "user_id,id", ignoreDuplicates: true }));
+    },
+    async putSessions(uid, sessions) {
+      if (activeUid !== uid) throw new Error("Account changed.");
+      if (!sessions.length) return;
+      const rows = sessions.map(({ androidDeviceId, ...session }) => ({
+        user_id: uid,
+        ...toRow("sessions", session),
+        ...(androidDeviceId ? { android_device_id: androidDeviceId } : {})
+      }));
+      await result(client.from(tables.sessions).upsert(rows, { onConflict: "user_id,id", ignoreDuplicates: true }));
+    },
     put(uid, type, id, value) {
       if(type==="tasks") return queueTask(uid,id,{row:value});
       if (type==="profile") {

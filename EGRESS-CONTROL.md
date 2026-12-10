@@ -8,13 +8,13 @@ Supabase currently includes **5 GB uncached egress and a separate 5 GB cached eg
 
 Free has no usage charges, but exceeding quota can trigger a grace period and restrictions. Spend Cap is a Pro-only feature, and its documented behavior does not establish an exact pre-response byte ceiling. Knowing the 5 GB allowance does not provide an enforceable shared meter. [Cost controls](https://supabase.com/docs/guides/platform/cost-control).
 
-Android no longer uploads usage or polls profiles/focus history. Its task data and explicitly opted-in aggregate Social focus score sync. Social uses one bounded RPC on a five-minute foreground cadence; unchanged cumulative scores do not rewrite rows. Android does not upload individual focus-session histories.
+Android keeps device-usage tracking disabled. While Mob is open, it syncs account settings, tasks and completed focus sessions at five-minute intervals. Completed sessions queue locally and upload in batches of up to 100, with stable IDs to make retries safe. Profile, grove, heatmap, achievements and Wrapped use the same history across clients.
 
 ## What is implemented
 
 Flow uploads contain at most 80 changed hourly counters per request, with cumulative values and idempotent server reconciliation. Background uploads run at a 5-minute cadence. Retries preserve the local queue. Foreground sampling never makes a cloud request.
 
-The shared dashboard uses compact aggregate arrays and a per-device baseline to merge unsynced counters without double-counting. Profile polling excludes background photos and downloads a photo only when its hash changes. Settings writes are coalesced into a durable field-level queue. No Realtime subscription, Supabase-hosted video, or Supabase Storage asset download is used by Mob.
+The shared dashboard uses compact aggregate arrays and a per-device baseline to merge unsynced counters without double-counting. Focus-history sync checks the session count without downloading rows. When it changes, it tries the most recent three days first and falls back to the full list for older additions. Profile polling excludes background photos and downloads them only when the cached fingerprint changes. New wallpaper uploads are capped at 120 KB after compression. The account-focus migration adds the same fingerprint check for profile photos and adjusts leaderboard totals when older Android sessions migrate. Settings writes are coalesced into a durable field-level queue. Mob serves the focus video and sound recordings with the app instead of through Supabase.
 
 ## All relevant traffic
 
