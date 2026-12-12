@@ -9,7 +9,7 @@ parser = ArgumentParser()
 parser.add_argument("output", type=Path)
 args = parser.parse_args()
 source = Path(__file__).with_name("launcher.s")
-site = "https://usemob.netlify.app/"
+site = "https://usemob.pages.dev/"
 
 with TemporaryDirectory() as directory:
     build = Path(directory)

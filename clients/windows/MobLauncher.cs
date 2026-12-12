@@ -6,7 +6,7 @@ using Microsoft.Win32;
 
 internal static class MobLauncher
 {
-    private const string Site = "https://usemob.netlify.app/";
+    private const string Site = "https://usemob.pages.dev/";
 
     [STAThread]
     private static void Main(string[] args)
