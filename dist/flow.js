@@ -67,9 +67,9 @@ export function createFlow({ read, save, device, source, enabled, active, native
     if (api && !report) void sync();
     const status = root.querySelector("#flow-sync-status");
     if (status) status.textContent = api
-      ? (busy ? "Syncing…" : syncError ? syncError+" · usage queued" : navigator.onLine ? "Usage saved on this device" : "Offline · usage queued")
+      ? (busy ? "Syncing…" : syncError ? syncError+" · usage queued" : navigator.onLine ? "On device" : "Offline · usage queued")
         + (data.syncedAt ? " · Last synced " + new Date(data.syncedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : " · Waiting for first sync")
-      : "Saved on this device · Log in to sync";
+      : "On this device";
 
   };
   let local = read(storage(), { epoch: 0, hidden: [], rows: {} });
@@ -291,6 +291,27 @@ export function createFlow({ read, save, device, source, enabled, active, native
       }
       draw();
     },
+    async recap(androidClient = null) {
+      // Use the same deduplication as Flow without changing the selected report.
+      const range = rangeWindow("30-days");
+      const seq = revision;
+      if (androidClient) {
+        const remote = await androidClient.flowSnapshot(device, range.key);
+        if (!remote || seq !== revision) return null;
+        return {start:range.start,end:range.end,hours:remote.hours,items:remote.items};
+      }
+      let report = reportFor(range);
+      if (api && (!report || Date.now() - report.syncedAt > period)) {
+        try {
+          const requestedDevice = ownDevice();
+          const snapshot = await api.flowSnapshot(requestedDevice, range.key);
+          if (seq !== revision || !snapshot || snapshot.epoch !== local.epoch) return null;
+          report = {...snapshot, ownDevice: requestedDevice};
+        } catch { if (!report || seq !== revision) return null; }
+      }
+      const view = api ? combinedSnapshot(report, range) : localSnapshot(range);
+      return {start:range.start,end:range.end,hours:view.hours,items:view.items};
+    },
     exportData() {
       const range = rangeWindow(selectedRange, Date.now(), timeZoneMode);
       const report = api ? reportFor(range) : null;
@@ -392,23 +413,6 @@ function usageChart(hours, range, timeZoneMode = "utc") {
     + '<div class="usage-legend">' + [...bins].map(([source]) => '<span><i style="background:' + colors[source] + '"></i>' + names[source] + '</span>').join("") + '</div>';
 }
 
-function chartCard(title, items) {
-  const top = items.slice(0, 5);
-  if (items.length > 5) top.push(["", "Other", items.slice(5).reduce((sum, item) => sum + item[2],0)]);
-  const total = top.reduce((sum, row) => sum + row[2], 0);
-  if (!total) return "";
-  const palette = ["#a1bafb", "#9be4ee", "#68dcb6", "#bed8ae", "#f0dc89", "#edbd89"];
-  let end = 0;
-  const stops = top.map((row,i) => {
-    const start = end;
-    end += row[2] / total * 100;
-    return palette[i] + " " + start + "% " + end + "%";
-  });
-  return '<section class="card"><h2>' + title + '</h2><div class="usage-breakdown"><div class="usage-legend">' + top.map((row,i) =>
-    '<span><i style="background:' + palette[i] + '"></i>' + html(row[1]) + ' · ' + Math.round(row[2] / total * 100) + '%</span>').join("")
-    + '</div><div class="usage-pie" aria-hidden="true" style="background:conic-gradient(' + stops.join(",") + ')"></div></div></section>';
-}
-
 function renderFlow(root, data, signedIn, range, waiting) {
   if (!root) return;
   const tzMode = data.timeZoneMode || "utc";
@@ -433,20 +437,63 @@ function renderFlow(root, data, signedIn, range, waiting) {
   const options = Object.entries(ranges).map(([key, value]) =>
     '<button type="button" class="button range-chip' + (key === range.key ? ' active' : '') + '" data-action="flow-range" data-id="' + key + '" aria-pressed="' + (key === range.key) + '">' + value.label + '</button>').join("");
   root.classList.toggle('flow-loading', waiting && !total && navigator.onLine);
-  root.innerHTML = '<div class="flow-report-toolbar"><div class="flow-date-range" role="group" aria-label="Date range in UTC">' + options + '</div>'
-    + '<p id="flow-sync-status" class="small-text muted" role="status"></p></div>'
-    + '<section class="usage-metrics" aria-label="' + range.label + '">' + [["Total usage", duration(total)], ["Sessions", data.visits],
-      ["Daily average", duration(total / range.days)], ["Devices", data.devices]].map(([label,value]) =>
-      '<div class="card"><div class="tally">' + label + '</div><div class="stat-value">' + value + '</div></div>').join("")
-    + '</section><section class="card flow-chart-card"><div class="flow-chart-heading"><h2>Usage time · ' + range.label
-    + '</h2><button type="button" class="text-action" data-action="flow-tz" title="Toggle chart timezone">' + (tzMode === "local" ? "Local time" : "UTC") + '</button></div>' + usageChart(data.hours, range, tzMode)
-    + '</section><div class="usage-grid"><section class="card"><h2>' + (signedIn ? "All devices" : "This device") + '</h2><label class="field">Usage list<select id="flow-list-filter">'
-    + [["all","All usage"],["apps","Apps"],["websites","Websites"]].map(([value,label])=>'<option value="'+value+'" '+(data.listFilter===value ? "selected" : "")+'>'+label+'</option>').join("")
-    + '</select></label><ul class="usage-list">' + (rows || '<li class="muted">' + (waiting ? 'No synced usage available for this period yet.' : 'No visible usage in this period.') + '</li>')
-    + '</ul><details><summary>Hidden usage (' + data.hidden.length + ')</summary><ul class="usage-list">' + (hidden || '<li>No hidden entries.</li>') + '</ul></details>'
-    + '<button type="button" class="text-action" data-action="flow-clear">Clear usage</button></section><div class="usage-pies">'
-    + chartCard("App usage", data.items.filter(row => ["app","desktop","mobile"].includes(row[0])))
-    + chartCard("Website usage", data.items.filter(row => ["website","web"].includes(row[0]))) + '</div></div>';
+  const websites = kind=>["website","web"].includes(kind);
+  const webSeconds = data.hours.reduce((s,[,kind,n])=>s+(websites(kind)?Number(n):0),0);
+  const appSeconds = Math.max(0,total-webSeconds);
+  const metrics = [["App time",duration(appSeconds)],["Website time",duration(webSeconds)],["Sessions",data.visits],["Devices",data.devices]];
+  const sorted=[...entries].sort((a,b)=>b[2]-a[2]);
+  const leaders=sorted.slice(0,4).map(([source,label,seconds])=>
+    `<div class="top-source"><div><span>${html(label)}</span><strong>${duration(seconds)}</strong></div><progress max="${Math.max(1,sorted[0][2])}" value="${seconds}" aria-label="${html(label)}"></progress></div>`).join("");
+  const search=root.querySelector("#flow-search")?.value||"";
+  const order=root.querySelector("#flow-sort")?.value||"time";
+  const tab=data.listFilter;
+  const viewTabs=[["all","All"],["apps","Apps"],["websites","Websites"]].map(([key,label])=>
+    `<button class="range-chip button" data-action="flow-filter" data-id="${key}" aria-pressed="${tab===key}">${label}</button>`).join("");
+  root.innerHTML=`<div class="flow-report-toolbar">
+    <div class="flow-date-range" role="group" aria-label="Date range">${options}</div>
+    <p id="flow-sync-status" class="small-text muted" role="status"></p></div>
+    <section class="usage-metrics" aria-label="${range.label}">
+      ${metrics.map(([label,value])=>`<div><div class="tally">${label}</div><div class="stat-value">${value}</div></div>`).join("")}
+    </section>
+    <div class="flow-summary">
+      <section class="card flow-chart-card">
+        <div class="flow-chart-heading"><h2>Activity</h2>
+        <button type="button" class="text-action" data-action="flow-tz" title="Switch time zone">${tzMode==="local"?"Local time":"UTC"} ⇄</button></div>
+        ${usageChart(data.hours,range,tzMode)}
+      </section>
+      <section class="card top-sources"><h2>Most used</h2>
+        ${leaders || `<div class="flow-blank"><strong>${waiting?"Checking your activity…":"No activity yet"}</strong><p>Use Tracking to connect a browser or enable app tracking on Windows.</p></div>`}
+      </section>
+    </div>
+    <section class="card flow-table">
+      <div class="flow-chart-heading"><h2>Usage details</h2><div class="flow-date-range" role="group" aria-label="Source">${viewTabs}</div></div>
+      <div class="flow-tools"><input type="search" id="flow-search" aria-label="Search activity" placeholder="Search apps and websites" value="${html(search)}">
+        <button id="flow-sort" class="button" value="${order}"></button>
+        <button class="button" data-action="export-flow-csv">Export CSV</button></div>
+      <ul class="usage-list" id="flow-entries">${rows}</ul>
+      <p class="muted small-text" id="no-results"></p>
+      <details><summary>Hidden items (${data.hidden.length})</summary><ul class="usage-list">${hidden||"<li>No hidden items.</li>"}</ul></details>
+      <div class="flow-foot"><small class="muted">App and website time can overlap.</small><button class="text-action" data-action="flow-clear">Clear usage</button></div>
+    </section>`;
+  const field=root.querySelector("#flow-search"), sort=root.querySelector("#flow-sort"), list=root.querySelector("#flow-entries");
+  const items=Array.from(list.children).map((node,i)=>({node,label:entries[i][1],seconds:entries[i][2],visits:entries[i][3]}));
+  function filterRows(){
+    const term=field.value.trim().toLowerCase();
+    let visible=0;
+    for(const item of items){
+      item.node.hidden=!item.label.toLowerCase().includes(term);
+      if(!item.node.hidden)visible++;
+    }
+    root.querySelector("#no-results").textContent=visible?"":term?"No matches. Try another name.":"No activity for this range.";
+  }
+  function sortRows(){
+    sort.textContent=sort.value==="time"?"Time ↓":sort.value==="visits"?"Sessions ↓":"Name A–Z";
+    items.sort((a,b)=>sort.value==="name"?a.label.localeCompare(b.label):sort.value==="visits"?b.visits-a.visits:b.seconds-a.seconds);
+    list.replaceChildren(...items.map(x=>x.node));
+  }
+  sort.onclick=()=>{sort.value=({time:"visits",visits:"name",name:"time"})[sort.value];sortRows()};
+  field.oninput=filterRows;
+  filterRows();sortRows();
   if (detailsOpen) root.querySelector("details").open=true;
   if (focusId) root.querySelector("#"+focusId)?.focus({preventScroll:true});
   else if (action) {

@@ -3,13 +3,15 @@ function csvCell(value) {
   return /[",\r\n]/.test(text) ? '"' + text.replaceAll('"', '""') + '"' : text;
 }
 
-export function buildExportJson({ account, settings, tasks, sessions, flowRows, taskMeta }) {
+export function buildExportJson({ account, settings, tasks, sessions, flowRows, taskMeta, notes = [], dayTags = {} }) {
   return JSON.stringify({
     exportedAt: new Date().toISOString(),
     account: account ? { uid: account.uid, email: account.email || "", displayName: account.displayName || "" } : { guest: true },
     settings,
     tasks,
     taskMeta: taskMeta || {},
+    notes,
+    dayTags,
     sessions,
     flowRows: flowRows || []
   }, null, 2);

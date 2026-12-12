@@ -30,7 +30,7 @@ try {
  for(const theme of ['plain','daylight','ocean','forest','photo']) {
   await page.evaluate(theme=>document.documentElement.dataset.theme=theme,theme);
   await page.getByRole('button',{name:'Due date',exact:true}).click();
-  assert.equal(await page.locator('.mob-picker-panel:popover-open').evaluate(n=>{const probe=document.createElement('span');probe.style.backgroundColor='var(--card)';document.body.append(probe);const matches=getComputedStyle(n).backgroundColor===getComputedStyle(probe).backgroundColor;probe.remove();return matches;}),true,'Calendar popup did not inherit the theme');
+  assert.equal(await page.locator('#task-form .mob-picker-panel:not([hidden])').evaluate(n=>{const probe=document.createElement('span');probe.style.backgroundColor='var(--well)';document.body.append(probe);const matches=getComputedStyle(n).backgroundColor===getComputedStyle(probe).backgroundColor;probe.remove();return matches;}),true,'Calendar popup did not inherit the theme');
   await page.screenshot({path:'.mob-build/audio-results/calendar-'+theme+'.png'});
   await page.keyboard.press('Escape');
  }
@@ -58,18 +58,18 @@ try {
  await page.getByRole('button',{name:'Pause focus sound',exact:true}).waitFor({timeout:12000});
  await page.getByRole('button',{name:'Pause focus sound',exact:true}).click();
  console.log('Focus task selection and actual audio Play/Pause passed.');
- assert.equal(await page.locator('#spotify-player iframe').getAttribute('height'),'352');
- const spotify = await page.locator('#spotify-player iframe').elementHandle();
- await page.getByRole('button',{name:'Theater',exact:true}).click();
- assert.equal(await page.getByRole('button',{name:'Expand Spotify player'}).count(),1);
+ const timerY=await page.locator('.timer-ring').evaluate(n=>n.getBoundingClientRect().top);
  await page.getByRole('button',{name:'Expand Spotify player'}).click();
- assert.equal(await page.locator('#spotify-player iframe').getAttribute('height'),'152');
+ const spotify=await page.locator('#spotify-player iframe').elementHandle();
+ assert.equal(await page.locator('.timer-ring').evaluate(n=>n.getBoundingClientRect().top),timerY);
+ await page.getByRole('button',{name:'Theater',exact:true}).click();
  assert.equal(await spotify.evaluate(element => element === document.querySelector('#spotify-player iframe')),true);
  assert.equal(await page.evaluate(() => {
-  const timer = document.querySelector('.focus-stage').getBoundingClientRect();
-  const music = document.querySelector('.music-card').getBoundingClientRect();
-  return music.top >= timer.bottom - 1;
- }),true,'Spotify overlaps the fullscreen timer');
+  const timer = document.querySelector('.timer-ring').getBoundingClientRect();
+  const music = document.querySelector('#spotify-player').getBoundingClientRect();
+  return music.left >= timer.right && music.height>0;
+ }),true,'Spotify should sit beside the timer');
+ await page.getByRole('button',{name:'Minimize Spotify player'}).click();
  await page.getByRole('button',{name:'Exit theater',exact:true}).click();
  await page.getByRole('button',{name:'Start',exact:true}).click();
  await page.getByRole('button',{name:'Pause',exact:true}).click();
@@ -82,15 +82,13 @@ try {
  await page.goto('http://127.0.0.1:4173/#settings');
  await page.getByRole('button',{name:'Focus sounds',exact:true}).click();
  const sound = page.locator('#sound-form');
- await sound.getByRole('button',{name:'Sound',exact:true}).click();
- await sound.getByRole('option',{name:'After the rain'}).click();
- await sound.getByRole('button',{name:'Duration',exact:true}).click();
- await sound.getByRole('option',{name:'1 hour'}).click();
- await sound.locator('[name="volume"]').fill('15');
- assert.equal(await sound.locator('output').innerText(),'15%');
+ assert.equal(await sound.getByRole('radio').count(),7);
+ await sound.getByRole('radio',{name:/After the rain/}).check();
+ assert.equal(await sound.locator('[name="volume"],[name="minutes"]').count(),0);
+ assert.equal(await sound.getByRole('radio',{name:/Barista/}).count(),1);
  await sound.getByRole('button',{name:'Save sound preferences'}).click();
  const preferences=await page.evaluate(()=>JSON.parse(localStorage.getItem('mob:guest')).settings.focusAudio);
- assert.deepEqual(preferences,{preset:'drips',minutes:60,volume:0.15});
+ assert.deepEqual(preferences,{preset:'drips'});
  await page.goto('http://127.0.0.1:4173/#focus');
  await page.getByRole('button',{name:'Play focus sound',exact:true}).click();
  await page.getByRole('button',{name:'Pause focus sound',exact:true}).click();

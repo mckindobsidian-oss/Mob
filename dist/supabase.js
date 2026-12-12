@@ -323,6 +323,7 @@ export async function connectSupabase(config) {
       if (!response.ok) throw data;
       return result(client.auth.setSession(data));
     },
+    syncWorkspace: (expected,since_rev,edits) => result(client.rpc("mob_workspace_sync",{expected,since_rev,edits})),
     async handle() {
       const row = await result(client.from("mob_handles").select("username").maybeSingle());
       return row?.username || "";

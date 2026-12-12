@@ -1,4 +1,4 @@
-const CACHE = "mob-shell-v26";
+const CACHE = "mob-shell-v30";
 const FILES = [
   "./", "./index.html", "./style.css", "./app.js", "./core.js",
   "./usage-rules.js", "./flow-controls.js", "./focus-audio.js", "./themed-controls.js", "./mob-platform.js", "./flow.js", "./settings-queue.js", "./supabase.js", "./supabase-config.js",
@@ -20,7 +20,7 @@ self.addEventListener("fetch", event => {
   const request = event.request;
   if (request.method !== "GET" || new URL(request.url).origin !== self.location.origin) return;
   if (request.headers.has("range") || new URL(request.url).pathname.endsWith(".mp4")) return;
-  if (/\/focus-(?:rain|drips)\.ogg$/.test(new URL(request.url).pathname)) {
+  if (/\/(?:focus-(?:rain|drips|cafe)|metiq-(?:train|crickets|brown|pink))\.ogg$/.test(new URL(request.url).pathname)) {
     event.respondWith((async () => {
       const cache = await caches.open(CACHE);
       const saved = await cache.match(request);

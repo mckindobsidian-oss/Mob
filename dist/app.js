@@ -14,6 +14,7 @@ import { createFlow } from "./flow.js";
 
 
 const icons = {
+  notes: '<path d="M5 3h14v13l-5 5H5zM14 21v-5h5M8 8h8M8 12h5"/>',
 
   today: '<rect x="3" y="4" width="18" height="17" rx="3"/><path d="M3 9h18M8 2v4m8-4v4"/><rect x="8" y="13" width="3" height="3" rx=".5"/>',
 
@@ -100,7 +101,7 @@ const longDay = key => formatDay(key, { weekday: "long", month: "long", day: "nu
 
 const dateWithYear = key => formatDay(key, { month: "long", year: "numeric" });
 
-const views = { today: ["Today", "today"], tasks: ["Tasks", "tasks"], focus: ["Focus", "timer"], calendar: ["Calendar", "calendar"], flow: ["Flow", "flow"], social: ["Social", "social"], settings: ["Settings", "settings"], profile: ["Profile", "user"] };
+const views = { notes:["Notes","notes"], today: ["Today", "today"], tasks: ["Tasks", "tasks"], focus: ["Focus", "timer"], calendar: ["Calendar", "calendar"], flow: ["Flow", "flow"], social: ["Social", "social"], settings: ["Settings", "settings"], profile: ["Profile", "user"] };
 
 // Android keeps a Flow placeholder; it never starts usage collection.
 
@@ -172,6 +173,9 @@ const devicePreferences = () => {
   const value = read("device-preferences", {});
   return Object.fromEntries(devicePreferenceKeys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 };
+if(read("twilight:guest",false)){
+  guest.settings.theme="violet";save("guest",guest);localStorage.removeItem("mob:twilight:guest");
+}
 let settings = { ...defaults, ...guest.settings, ...devicePreferences() };
 
 let tasks = guest.tasks;
@@ -276,6 +280,9 @@ function changeTheme() {
   const theme = ({ dusk: "ocean", moss: "forest" })[settings.theme] || settings.theme;
 
   document.documentElement.dataset.theme = theme;
+  try {
+    if (localStorage.getItem("mob:last-palette") !== theme) localStorage.setItem("mob:last-palette", theme);
+  } catch { /* The current page can still apply its palette. */ }
 
   const photo = /^data:image\/jpeg;base64,[a-z0-9+/=]+$/i.test(settings.photo) ? settings.photo : "";
 
@@ -489,8 +496,8 @@ function settleWilt(now) {
 
 
 function navigationOrder() {
-  const saved=read("navigation-order",[]);
-  const available = window.MobAndroid ? ["today", "tasks", "focus", "social", "settings"] : ["today", "tasks", "focus", "flow", "social"];
+  const saved=read("navigation:"+scope(),[]);
+  const available = window.MobAndroid ? ["today", "tasks", "notes", "focus", "social", "settings"] : ["today", "tasks", "notes", "focus", "flow", "social"];
   return [...new Set([...saved, ...available])].filter(key => available.includes(key));
 }
 let customAvatar = "";
@@ -638,7 +645,14 @@ function focusGarden() {
   return `<div class="focus-garden">
     <div class="garden-heading"><div><strong>Focus garden</strong><span data-garden-caption></span></div><span class="garden-today">${todayTrees} ${todayTrees === 1 ? "tree" : "trees"} today</span></div>
     <div class="garden-scene" id="garden-scene" aria-hidden="true">
-      <span class="garden-lawn"></span><span class="garden-plant">${gardenTree()}</span><span class="garden-plant garden-withered">${witheredTree()}</span>
+      <svg class="hills" viewBox="0 0 360 210" preserveAspectRatio="none">
+        <path fill="#94b6a1" d="M0 92Q55 45 135 104T360 64V210H0Z"/>
+        <path fill="#598e78" d="M0 95Q70 155 203 109T360 113V210H0Z"/>
+        <path fill="#38715e" d="M0 116Q100 104 179 143T360 128V210H0Z"/>
+        <path fill="#235549" d="M0 153Q118 194 245 153T360 145V210H0Z"/>
+        <path fill="#153f38" d="M0 188Q170 141 360 186V210H0Z"/>
+        <path d="M55 45q4 -3 8 2q3 -6 8 -5m9 13q4 -3 7 1q2 -4 6 -4" fill="none" stroke="#416358" stroke-width="1.6"/>
+      </svg><span class="garden-lawn"></span><span class="new-leaf"></span><span class="garden-plant">${gardenTree()}</span><span class="garden-plant garden-withered">${witheredTree()}</span>
     </div>
   </div>`;
 }
@@ -687,26 +701,23 @@ const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
 let clipOverride;
 
-let spotifyOpen = true;
-let expandedSpotifyOpen = false;
+let spotifyOpen = false;
+
 let focusSound;
 let soundBusy = false;
 function soundSettings() {
   const value = settings.focusAudio;
   return {
     preset: soundPresets.some(([key]) => key === value?.preset) ? value.preset : "rain",
-    volume: Number.isFinite(value?.volume) ? Math.max(0, Math.min(1, value.volume)) : .5,
-    minutes: [25, 60].includes(value?.minutes) ? value.minutes : 0
+    volume: 1, minutes: 0
   };
 }
 function soundCard() {
-  const { preset, minutes, volume } = soundSettings();
+  const { preset } = soundSettings();
   return `<form id="sound-form" class="dialog-body">
-    <label class="field">Sound<select name="preset">${soundPresets.map(([key, label]) =>
-      `<option value="${key}" ${preset === key ? "selected" : ""}>${label}</option>`).join("")}</select></label>
-    <label class="field">Duration<select name="minutes">${[[0, "Loop until paused"], [25, "25 minutes"], [60, "1 hour"]].map(([value, label]) =>
-      `<option value="${value}" ${minutes === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
-    <label class="field sound-volume"><span>Volume <output id="sound-volume-value">${Math.round(volume * 100)}%</output></span><input name="volume" type="range" min="0" max="100" value="${Math.round(volume * 100)}"></label>
+    <div class="sound-intro"><div><h2>Soundscapes</h2><p class="muted">Choose a backdrop for your next session.</p></div>
+      <button type="button" class="button" data-action="sound-preview">${icon(focusSound?.playing ? "pause" : "play")} ${focusSound?.playing ? "Pause" : "Listen"}</button></div>
+    <div class="sound-choices">${soundPresets.map(([key,label],i)=>`<label class="sound-tile" data-sound="${key}"><input type="radio" name="preset" value="${key}" ${preset===key?"checked":""}><span>${label}</span><small>${["Coffee shop","Soft rainfall","Water drops","Evening crickets","Rolling tracks","Deep and steady","Soft and balanced"][i]}</small></label>`).join("")}</div>
     <button class="button primary" type="submit">Save sound preferences</button>
   </form>`;
 }
@@ -717,14 +728,32 @@ function focusSoundButton() {
   return `<button class="icon-button stage-icon" data-action="sound-toggle" aria-label="${label}" aria-pressed="${playing}" title="${label}" ${soundBusy ? "disabled" : ""}>${icon(playing ? "pause" : "play")}</button>`;
 }
 
+async function previewSound(restart) {
+  const form = $("#sound-form");
+  if (!form) return;
+  focusSound ||= createFocusAudio(() => render());
+  const button = form.querySelector("[data-action=sound-preview]");
+  if (!restart && (focusSound.playing || soundBusy)) {
+    focusSound.pause();
+    soundBusy = false;
+  } else {
+    const mix = new FormData(form);
+    soundBusy = true;
+    button.textContent = "Loading…";
+    try { await focusSound.play(mix.get("preset"),1,0); }
+    catch { toast("Couldn’t play this recording. Check your connection and retry."); }
+    finally { soundBusy=false; }
+  }
+  button.innerHTML = focusSound.playing ? icon("pause")+" Pause" : icon("play")+" Listen";
+}
 async function toggleFocusSound(){
  if(soundBusy)return;
  focusSound ||= createFocusAudio(() => render());
  if(focusSound.playing){focusSound.pause();render();return;}
   soundBusy=true;
   try {
-    const { preset, volume, minutes } = soundSettings();
-    const playback = focusSound.play(preset, volume, minutes);
+    const { preset } = soundSettings();
+    const playback = focusSound.play(preset, 1, 0);
     render();
     await playback;
   } catch(error){toast(error.message||"Sound could not start. Tap Play to retry.");}
@@ -746,14 +775,9 @@ function focusView() {
 
         <div class="stage-controls" id="stage-controls"></div>
 
-      </section>
-
-      <div class="focus-audio-column"><section class="card music-card">
-
         <div class="form-actions" id="music-actions"></div>
-        <div id="spotify-player"></div>
-
-      </section></div>
+        <div id="spotify-player" hidden></div>
+      </section>
 
     </div>`;
 
@@ -768,7 +792,7 @@ function renderFocus() {
   const layout = $("#focus-layout");
   const fullscreen = document.fullscreenElement === layout;
   const expanded = theater || fullscreen;
-  if (!expanded) expandedSpotifyOpen = false;
+
 
   const canPlayByDefault = window.MobAndroid || (!matchMedia("(pointer: coarse)").matches && !navigator.connection?.saveData);
   const showMotion = clipOverride ?? (settings.motion && !reducedMotion.matches && canPlayByDefault);
@@ -781,9 +805,11 @@ function renderFocus() {
 
   document.body.classList.toggle("focus-expanded", theater || fullscreen);
 
+  if (!video.getAttribute("src")) {
+    video.preload = "auto";
+    video.src = "./focus-shore-loop.mp4";
+  }
   if (showMotion) {
-
-    if (!video.getAttribute("src")) video.src = "./focus-shore-loop.mp4";
 
     if (video.paused) void video.play().catch(() => {});
 
@@ -798,7 +824,7 @@ function renderFocus() {
 
       <button class="icon-button stage-icon" data-action="theater" aria-pressed="${theater}" aria-label="${theater ? "Exit theater" : "Theater"}" title="${theater ? "Exit theater" : "Theater"}">${icon("theater")}</button>
 
-      <button class="icon-button stage-icon" data-action="fullscreen" aria-pressed="${fullscreen}" aria-label="${fullscreen ? "Exit fullscreen" : "Fullscreen"}" title="${fullscreen ? "Exit fullscreen" : "Fullscreen"}">${icon("fullscreen")}</button>
+      ${window.MobAndroid ? "" : `      <button class="icon-button stage-icon" data-action="fullscreen" aria-pressed="${fullscreen}" aria-label="${fullscreen ? "Exit fullscreen" : "Fullscreen"}" title="${fullscreen ? "Exit fullscreen" : "Fullscreen"}">${icon("fullscreen")}</button>`}
 
     </div>
 
@@ -827,7 +853,7 @@ function renderMusic(expanded) {
   const player = $("#spotify-player");
 
 
-  const open = expanded ? expandedSpotifyOpen : spotifyOpen;
+  const open = spotifyOpen;
   if (open || player.dataset.source) {
 
     url ||= "https://open.spotify.com/playlist/37i9dQZF1DWZeKCadgRdKQ";
@@ -838,7 +864,7 @@ function renderMusic(expanded) {
 
       player.dataset.source = source;
 
-      player.innerHTML = `<iframe title="Spotify focus music" src="${escape(source)}" height="152" loading="lazy" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"></iframe>`;
+      player.innerHTML = `<iframe title="Spotify focus music" src="${escape(source)}" height="352" loading="lazy" allow="autoplay; clipboard-write; encrypted-media"></iframe>`;
 
     }
 
@@ -846,12 +872,12 @@ function renderMusic(expanded) {
 
   player.hidden = !open;
   const frame = player.querySelector("iframe");
-  if (frame) frame.height = expanded ? "152" : "352";
+  if (frame) frame.height = "352";
 
   const actions = $("#music-actions");
 
   const label = open ? "Minimize Spotify player" : "Expand Spotify player";
-  const markup = `<button class="button spotify-launcher" data-action="spotify-player" aria-controls="spotify-player" aria-expanded="${open}" aria-label="${label}" title="${label}">${open ? "− Spotify" : icon("spotify")}</button>${open && !expanded ? '<button class="button" data-action="spotify-link">Change Spotify link</button>' : ""}`;
+  const markup = `<button class="button spotify-launcher" data-action="spotify-player" aria-controls="spotify-player" aria-expanded="${open}" aria-label="${label}" title="${label}">${icon("spotify")}${open ? " ×" : ""}</button>${open && !expanded ? '<button class="button" title="Change Spotify link" aria-label="Change Spotify link" data-action="spotify-link">↗</button>' : ""}`;
 
   if (actions.innerHTML !== markup) actions.innerHTML = markup;
 
@@ -860,6 +886,7 @@ function renderMusic(expanded) {
 
 
 async function fullScreen() {
+  if (window.MobAndroid) return;
 
   const stage = $("#focus-layout");
 
@@ -911,7 +938,7 @@ function todayView() {
 
     .find(task => reminderTimestamp(task) > Date.now());
 
-  return `<div class="page-heading"><div><div class="kicker">${longDay(day)}</div><h1>Today</h1></div><div class="inline streak-pill">${icon("flame")} ${streak} day streak</div></div>
+  return `<div class="page-heading"><div><div class="kicker">${longDay(day)}</div><h1>Today</h1></div><div class="home-actions"><button class="recap-launch" data-action="open-wrapped">${icon("spark")} 2026 Wrapped</button><div class="inline streak-pill">${icon("flame")} ${streak} day streak</div></div></div>
 
     <section class="hero quest"><div class="hero-copy"><h2>Daily focus</h2><p>${focusCount} / ${settings.focusGoal} sessions</p><progress aria-label="Daily focus goal" value="${focusCount}" max="${settings.focusGoal}"></progress></div><a class="button primary" href="#focus">${icon("play")} Focus</a></section>
 
@@ -975,7 +1002,210 @@ function achievementView() {
 
 
 
+// Local-first workspace. Only dirty keys are queued, never a second copy of note bodies.
+let deskTimer, workspaceBusy = false;
+function records(kind, data) {
+  if(kind==="notes") return new Map(data.map(note=>["note:"+note.id,note]));
+  if(kind==="day-tags") return new Map(Object.entries(data).map(([day,tags])=>["date:"+day,tags]));
+  return new Map([["navigation",data]]);
+}
+function queueWorkspace(kind,before,after,seed=false){
+  if(!account)return;
+  const old=records(kind,before), next=records(kind,after);
+  const key="desk-queue:"+scope(), pending=read(key,{});
+  for(const name of new Set([...old.keys(),...next.keys()])){
+    if(JSON.stringify(old.get(name))===JSON.stringify(next.get(name)))continue;
+    if(!seed || !pending[name])pending[name]={token:id(),seed};
+  }
+  save(key,pending);
+  clearTimeout(deskTimer);
+  deskTimer=setTimeout(syncDesk,1600);
+}
+function startDesk(){
+  if(!account || !api?.syncWorkspace)return;
+  if(!read("desk-seeded:"+scope(),false)){
+    queueWorkspace("notes",[],notebook(),true);
+    queueWorkspace("day-tags",{},calendarTags(),true);
+    const order=read("navigation-order",[]);
+    if(order.length){save("navigation:"+scope(),order);queueWorkspace("navigation",[],order,true);}
+    save("desk-seeded:"+scope(),true);
+  }
+  void syncDesk();
+}
+async function syncDesk(){
+  if(!account || !api?.syncWorkspace || !navigator.onLine || workspaceBusy)return;
+  const owner=scope(), key="desk-queue:"+owner, cursor="desk-cursor:"+owner;
+  workspaceBusy=true;
+  try {
+    const pending=read(key,{});
+    const all=new Map([...records("notes",notebook()),...records("day-tags",calendarTags()),["navigation",read("navigation:"+owner,[])]]);
+    const changes=[];
+    let bytes=0;
+    for(const [name,meta] of Object.entries(pending)){
+      const entry={key:name,value:all.get(name)??null,seed:meta.seed};
+      const size=new Blob([JSON.stringify(entry)]).size;
+      if(size>255000){if($("#note-status"))$("#note-status").textContent="Note too large to sync";continue;}
+      if(changes.length===64 || bytes+size>800000)break;
+      changes.push(entry);bytes+=size;
+    }
+    const delta=await api.syncWorkspace(owner,read(cursor,0),changes);
+    if(owner!==scope())return;
+    const latest=read(key,{});
+    for(const item of changes)if(latest[item.key]?.token===pending[item.key].token)delete latest[item.key];
+    const notes=records("notes",notebook()),tags=calendarTags();
+    let changed=false;
+    for(const [name,value] of delta.rows){
+      if(latest[name])continue;
+      if(name.startsWith("note:")){
+        const noteId=name.slice(5);
+        if(noteId===activeNote && document.activeElement?.closest("#note-editor")){
+          document.activeElement.blur();
+        }
+        if(value)notes.set(name,{id:noteId,title:value.title,body:value.body,updated:value.updated});
+        else notes.delete(name);
+      }else if(name.startsWith("date:")){
+        if(value)tags[name.slice(5)]=value;else delete tags[name.slice(5)];
+      }else if(name==="navigation")save("navigation:"+owner,value||[]);
+      changed=true;
+    }
+    if(changed){
+      save("notes:"+owner,[...notes.values()].sort((a,b)=>b.updated-a.updated));
+      save("day-tags:"+owner,tags);
+    }
+    save(key,latest);save(cursor,delta.cursor);
+    save("desk-pull:"+owner,Date.now());
+    if(changed && ["notes","tasks","settings"].includes(route()))render();
+    if($("#note-status"))$("#note-status").textContent=Object.keys(latest).length?"Saved locally · sync pending":"Synced";
+    if(delta.more || (changes.length && Object.keys(latest).length))deskTimer=setTimeout(syncDesk,1800);
+  } catch {
+    if(owner===scope() && $("#note-status"))$("#note-status").textContent="Saved locally · retrying later";
+  } finally {
+    workspaceBusy=false;
+    if(account && owner!==scope())void syncDesk();
+  }
+}
+function refreshDesk(){
+  if(account && !document.hidden && (Date.now()-read("desk-pull:"+scope(),0)>300000 || Object.keys(read("desk-queue:"+scope(),{})).length))void syncDesk();
+}
+window.addEventListener("online",refreshDesk);
+window.addEventListener("hashchange",()=>{if(["notes","tasks"].includes(route()))refreshDesk();});
+document.addEventListener("visibilitychange",refreshDesk);
+setInterval(()=>{if(["notes","tasks"].includes(route()))refreshDesk();},300000);
+
+const notebook = () => read("notes:"+scope(), []);
+const calendarTags = () => read("day-tags:"+scope(), {});
+let activeNote = "", tagFilter = "";
+function storeLocal(key,value) {
+  try {
+    const previous=read(key+":"+scope(),key==="day-tags"?{}:[]);
+    save(key+":"+scope(),value);
+    queueWorkspace(key,previous,value);
+    return true;
+  }
+  catch { toast("Storage full. Changes were not saved."); return false; }
+}
+function noteList(notes,selected) {
+  return notes.map(note => `<button class="note-row" data-action="note-open" data-id="${note.id}" aria-pressed="${note.id===selected}">
+    <strong>${escape(note.title.trim() || "Untitled note")}</strong>
+    <span>${escape(note.body.trim().split("\n")[0] || "Empty note")}</span>
+    <small>${new Date(note.updated).toLocaleDateString(undefined,{month:"short",day:"numeric"})}</small></button>`).join("");
+}
+function notesView() {
+  const notes = notebook();
+  const current = notes.find(n=>n.id===activeNote) || notes[0];
+  activeNote=current?.id || "";
+  return heading("Notes","",`<button class="button primary" data-action="note-new">${icon("plus")} New note</button>`)+
+    `<div class="notebook">
+      <aside class="card"><input type="search" id="note-search" placeholder="Search notes" aria-label="Search notes">
+      <div id="note-list">${noteList(notes,activeNote)}</div><p class="no-notes muted">No notes here</p></aside>
+      ${current ? `<section class="card" id="note-editor" data-owner="${scope()}">
+        <div class="card-header"><span class="muted" id="note-status">${account?"Account notes":"Saved on this device"}</span>
+        <button class="text-action" data-action="note-delete">Delete note</button></div>
+        <input id="note-title" aria-label="Note title" maxlength="120" placeholder="Untitled note" value="${escape(current.title)}">
+        <textarea id="note-body" aria-label="Note body" placeholder="Start writing…">${escape(current.body)}</textarea>
+      </section>` : `<section class="card blank-note">${icon("notes")}<h2>Your notebook</h2><p>Keep your ideas and class notes together.</p><button class="button primary" data-action="note-new">Write your first note</button></section>`}
+    </div>`;
+}
+document.addEventListener("input",({target})=>{
+  if(target.id==="note-search"){
+    const term=target.value.toLowerCase().trim();
+    $("#note-list").innerHTML=noteList(notebook().filter(n=>(n.title+" "+n.body).toLowerCase().includes(term)),activeNote);
+  }
+  if(!target.closest("#note-editor") || target.closest("#note-editor").dataset.owner!==scope()) return;
+  const notes=notebook(),note=notes.find(n=>n.id===activeNote);
+  if(!note)return;
+  Object.assign(note,{title:$("#note-title").value,body:$("#note-body").value,updated:Date.now()});
+  const ordered=[note,...notes.filter(n=>n!==note)];
+  const ok=storeLocal("notes",ordered);
+  $("#note-status").textContent=ok?(account?"Saved locally · syncing":"Saved on this device"):"Unsaved changes";
+  if(ok){$("#note-search").value="";$("#note-list").innerHTML=noteList(ordered,activeNote);}
+});
+function tagEditor(){
+
+  const week=["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
+  modal("day-tags","Add tags",`<form class="dialog-body" id="day-tags" data-owner="${scope()}">
+    <label class="field">Tag name<input name="tag" required maxlength="32" placeholder="Tag name" autocomplete="off" autofocus></label>
+    <label class="field">Starting on<input type="date" required name="from" value="${selectedDay}"></label>
+    <label class="repeat-choice"><input type="checkbox" name="repeat"> Repeat on specific weekdays</label>
+    <div class="repeat-fields"><div class="tag-row">${week.map((d,i)=>`<label><input type="checkbox" name="weekday" value="${i}" ${i===dayDate(selectedDay).getDay()?"checked":""}> ${d}</label>`).join("")}</div>
+      <label class="field">Through<input type="date" name="until" value="${offsetDay(selectedDay,28)}"></label></div>
+    <p class="muted small-text">${account?"Tags sync with your account.":"Sign in to sync new tags."}</p><p class="error" role="alert"></p>
+    <div class="form-actions"><button class="button primary" type="submit">Apply tag</button></div></form>`);
+}
+function applyDayTags(form,values){
+  if(form.dataset.owner!==scope())return closeDialog();
+  const tags=calendarTags(), start=values.get("from"), repeat=values.has("repeat");
+  const end=repeat?values.get("until"):start, weekdays=values.getAll("weekday");
+  const label=values.get("tag").trim().replace(/\s+/g," ");
+  if(!label || !/^\d{4}-/.test(start) || !/^\d{4}-/.test(end) || end<start || end>offsetDay(start,366))return formError(form,"Enter a tag and choose a date range up to one year.");
+  const name=Object.values(tags).flat().find(t=>t.toLowerCase()===label.toLowerCase()) || label;
+  let first="",count=0;
+  for(let d=start, i=0;d<=end && i<=366;i++,d=offsetDay(d,1)){
+    if(repeat&&!weekdays.includes(String(dayDate(d).getDay())))continue;
+    first ||= d;
+    const before=tags[d]||[];
+    const after=[...new Set([...before,name])];
+    if(before.length!==after.length)count++;
+    if(after.length)tags[d]=after;else delete tags[d];
+  }
+  if(!first)return formError(form,"Choose a weekday that occurs in this range.");
+  if(!storeLocal("day-tags",tags))return;
+  tagFilter="";closeDialog();actions["calendar-day"](first);
+  toast(count ? `${count} ${count===1?"day":"days"} updated` : "No tags changed");
+}
+const deskActions={
+  "note-open":key=>{activeNote=key;render();},
+  "note-new":()=>{
+    const item={id:id(),title:"",body:"",updated:Date.now()};
+    if(!storeLocal("notes",[item,...notebook()]))return;
+    activeNote=item.id;render();$("#note-title").focus();
+  },
+  "note-delete":()=>modal("note-delete","Delete this note?",`<div class="form-actions"><button class="button" data-action="close">Cancel</button><button class="button danger" data-action="note-confirm" data-id="${activeNote}">Delete</button></div>`),
+  "note-confirm":key=>{if(storeLocal("notes",notebook().filter(n=>n.id!==key))){closeDialog();activeNote="";render();}},
+  "tag-days":tagEditor,
+  "tag-remove":name=>{
+    const tags=calendarTags();
+    tags[selectedDay]=(tags[selectedDay]||[]).filter(t=>t!==name);
+    if(!tags[selectedDay].length)delete tags[selectedDay];
+    if(storeLocal("day-tags",tags)){tagFilter="";render();}
+  },
+  "tag-filter":name=>{
+    tagFilter=tagFilter===name?"":name;
+    const tags=calendarTags();
+    if(tagFilter){
+      const matches=Object.keys(tags).filter(d=>tags[d].includes(name)).sort();
+      actions["calendar-day"](matches.find(d=>d>=selectedDay)||matches[0]);
+    }else render();
+  }
+};
+
 function tasksView() {
+  const tags = calendarTags();
+  const labels = [...new Set(Object.values(tags).flat())].sort();
+  const matches = Object.keys(tags).filter(d=>tags[d].includes(tagFilter)).sort();
+  const chips = labels.map(t=>`<button class="tag-chip" data-action="tag-filter" data-id="${escape(t)}" aria-pressed="${tagFilter===t}">${escape(t)}</button>`).join("");
+  const filterBar = chips ? `<div class="tag-row filters"><button class="tag-chip" aria-pressed="${!tagFilter}" data-action="tag-filter" data-id="">All days</button>${chips}</div>` : "";
+  const selectedTags = (tags[selectedDay]||[]).map(t=>`<button class="tag-chip" data-action="tag-remove" title="Remove from this date" data-id="${escape(t)}">${escape(t)} ×</button>`).join("");
 
   const first = dayDate(month);
 
@@ -998,7 +1228,7 @@ function tasksView() {
     const count = taskCounts.get(key) || 0;
 
     const selected = !showUndatedTasks && key === selectedDay;
-    return `<button class="calendar-day ${selected ? "selected" : ""} ${key === day ? "today" : ""} ${key.slice(0,7) !== month.slice(0,7) ? "other" : ""}" data-action="calendar-day" data-id="${key}" aria-label="${longDay(key)}, ${count} tasks" aria-pressed="${selected}">${Number(key.slice(8))}<span class="calendar-mark ${count ? "" : "none"}" style="width:${Math.min(count, 4) * 4 + 5}px"></span></button>`;
+    return `<button class="calendar-day ${tagFilter && !matches.includes(key)?"unmatched":""} ${selected ? "selected" : ""} ${key === day ? "today" : ""} ${key.slice(0,7) !== month.slice(0,7) ? "other" : ""}" data-action="calendar-day" data-id="${key}" title="${escape((tags[key]||[]).join(", "))}" aria-label="${longDay(key)}, ${count} tasks ${escape((tags[key]||[]).join(", "))}" aria-pressed="${selected}">${Number(key.slice(8))}${tags[key]?`<span class="date-tag">${escape(tags[key][0])}${tags[key].length>1?" +"+(tags[key].length-1):""}</span>`:""}<span class="calendar-mark ${count ? "" : "none"}" style="width:${Math.min(count, 4) * 4 + 5}px"></span></button>`;
 
   }).join("");
 
@@ -1009,12 +1239,13 @@ function tasksView() {
     : task.date === selectedDay || task.completedDay === selectedDay);
   const undated = tasks.filter(task => !task.date && !task.completedDay).length;
 
-  return `${heading("Tasks")}<div class="calendar-layout"><section class="card">
+  return `${heading("Tasks","",`<div class="tag-tools">${filterBar}<button class="button primary" data-action="tag-days">${icon("plus")} Add tags</button></div>`)}<div class="calendar-layout"><section class="card">
 
     <div class="card-header"><h2>${dateWithYear(month)}</h2><div class="section-actions"><button class="icon-button small" data-action="month-prev" aria-label="Previous month">${icon("chevron-left")}</button><button class="text-action" data-action="month-today">Today</button><button class="icon-button small" data-action="month-next" aria-label="Next month">${icon("chevron-right")}</button></div></div>
 
+
     <div class="calendar-grid">${headers}${days}</div>
-    ${undated ? `<button class="text-action calendar-undated" data-action="undated" aria-pressed="${showUndatedTasks}">Undated tasks (${undated})</button>` : ""}</section><section class="card">${sectionTitle("calendar", showUndatedTasks ? "Undated tasks" : longDay(selectedDay), `${list.length} ${list.length === 1 ? "task" : "tasks"}`)}<div class="task-list">${taskRows(list, "No tasks for this date.", true)}</div>${window.MobAndroid ? "" : `<div class="task-footer"><button class="text-action" data-action="task-new" data-id="${selectedDay}">${icon("plus")} Add a task</button></div>`}</section></div>`;
+    ${undated ? `<button class="text-action calendar-undated" data-action="undated" aria-pressed="${showUndatedTasks}">Undated tasks (${undated})</button>` : ""}</section><section class="card">${sectionTitle("calendar", showUndatedTasks ? "Undated tasks" : longDay(selectedDay), `${list.length} ${list.length === 1 ? "task" : "tasks"}`)}${!showUndatedTasks && selectedTags?`<div class="tag-row">${selectedTags}</div>`:""}<div class="task-list">${taskRows(list, "No tasks for this date.", true)}</div>${window.MobAndroid ? "" : `<div class="task-footer"><button class="text-action" data-action="task-new" data-id="${selectedDay}">${icon("plus")} Add a task</button></div>`}${tagFilter?`<div class="match-list"><strong>${escape(tagFilter)} · ${matches.length} dates</strong>${matches.map(d=>`<button class="text-action" data-action="calendar-day" data-id="${d}">${longDay(d)}</button>`).join("")}</div>`:""}</section></div>`;
 
 }
 
@@ -1207,6 +1438,7 @@ function drawBudget() {
 
 
 
+let flowPanel="overview";
 function flowView() {
   if(window.MobAndroid)return `${heading("Flow", "Your focus, with room to grow.")}<section class="card coming-soon">${icon("flow")}<span class="pill">Coming soon</span><h2>Flow for Android</h2><p>App usage tracking and usage limits are not available on Android yet.</p><p class="muted">For now, use tasks, Pomodoro, Social and local YouTube Shorts blocking. Website and Windows usage stay on those devices.</p></section>`;
 
@@ -1219,8 +1451,10 @@ function flowView() {
     ? `<label class="switch"><input type="checkbox" id="flow-tracking" role="switch" ${trackingAllowed ? "checked" : ""}> Track foreground apps</label>`
     : browserSetup;
   const trackingMenu = `<details class="flow-tracking-menu"><summary class="button">${icon("flow")} Tracking</summary><div class="card flow-tracking-panel">${tracking}<p class="small-text muted" id="device-tracking-status" role="status"></p></div></details>`;
-  return `${heading("Flow", "See where your time goes.", trackingMenu)}
-    <div id="flow-dashboard"></div>${flowControls.render()}
+  return `${heading("Flow", "", trackingMenu)}
+    <div class="flow-tabs">${[["overview","Overview"],["limits","Limits & blocking"]].map(([key,name])=>`<button data-action="flow-panel" data-id="${key}" aria-pressed="${flowPanel===key}">${name}</button>`).join("")}</div>
+    <div id="flow-dashboard" ${flowPanel==="overview"?"":"hidden"}></div>
+    <div class="limit-panel" ${flowPanel==="limits"?"":"hidden"}>${flowControls.render()}
     <div class="flow-layout">
 
       <section class="card flow-safety">${sectionTitle("shield", "Focus blocking", "")}
@@ -1233,7 +1467,7 @@ function flowView() {
 
       </section>
 
-    </div>`;
+    </div></div>`;
 
 }
 
@@ -1301,13 +1535,10 @@ function render() {
   else settingsLink.removeAttribute("aria-current");
   document.body.classList.toggle("android-app",Boolean(window.MobAndroid));
   $("#sidebar").inert = Boolean(window.MobAndroid);
-  $("#mobile-menu").hidden = Boolean(window.MobAndroid);
-  $(".new-button").hidden = Boolean(window.MobAndroid);
-  $(".mobile-account").innerHTML=avatarMarkup();
 
   $("#nav").innerHTML = nav;
 
-  $("#mobile-nav").innerHTML = nav;
+  $("#mobile-nav").innerHTML = nav + (window.MobAndroid ? "" : `<a class="nav-button ${page === "settings" ? "active" : ""}" href="#settings">${icon("settings")}<span>Settings</span></a>`);
 
   $("#profile").innerHTML = `<span class="avatar">${avatarMarkup()}</span>`;
 
@@ -1315,9 +1546,8 @@ function render() {
 
   renderSidebar();
 
-  $("#crumb").textContent = views[page][0];
 
-  const markup = { today: todayView, tasks: tasksView, social: socialView, focus: focusView, flow: flowView, settings: settingsView, profile: profileView };
+  const markup = { notes: notesView, today: todayView, tasks: tasksView, social: socialView, focus: focusView, flow: flowView, settings: settingsView, profile: profileView };
 
   const active = document.activeElement;
 
@@ -1331,7 +1561,7 @@ function render() {
 
   const editingSettings = page === "settings" && $("#view form")?.contains(active) && !refreshSettingsView;
   refreshSettingsView = false;
-  if (!editingSettings && (page !== "focus" || !$("#focus-stage"))) $("#view").innerHTML = markup[page]();
+  if (!(page === "notes" && active?.closest("#note-editor") && active.closest("#note-editor").dataset.owner === scope()) && !editingSettings && (page !== "focus" || !$("#focus-stage"))) $("#view").innerHTML = markup[page]();
 
   if (page === "focus") renderFocus();
 
@@ -1380,9 +1610,10 @@ function drawClock() {
     const progress = isFocus ? Math.max(0, Math.min(1, 1 - remaining / timer.duration)) : 0;
     const withered = isFocus && !timer.endsAt && wilts.some(plant => plant.id === timer.id);
     const phase = !isFocus ? "rest" : !timer.id ? "seed" : withered ? "withered" : progress < .33 ? "sprout" : progress < .67 ? "sapling" : "canopy";
+    garden.style.setProperty("--growth", progress * 100 + "%");
     if (garden.dataset.phase !== phase) garden.dataset.phase = phase;
     const caption = $("[data-garden-caption]");
-    const label = !isFocus ? "Rest between sessions" : !timer.id ? "Start a session to plant a seed" : withered ? "Withered Sapling · Resume to plant again" : !timer.endsAt ? "Growth paused" : `${Math.floor(progress * 100)}% grown`;
+    const label = !isFocus ? "Rest between sessions" : !timer.id ? "Start a session to grow a tree" : withered ? "Withered Sapling · Resume to plant again" : !timer.endsAt ? "Growth paused" : `${Math.floor(progress * 100)}% grown`;
     if (caption.textContent !== label) caption.textContent = label;
   }
   document.title = timer.endsAt ? `${time} · ${timerLabels[timer.mode]} · Mob` : `Mob · ${views[route()][0]}`;
@@ -1826,13 +2057,14 @@ function settingsView(tab = settingsTab) {
 
   const themeOptions = {
 
-    plain: ["Graphite", "linear-gradient(135deg,#111613 55%,#c1dbb1 55%)"],
+    plain: ["Graphite", "linear-gradient(135deg,#131618 55%,#afe7c7 55%)"],
 
-    daylight: ["Daylight", "linear-gradient(135deg,#f1f3ec 55%,#315b40 55%)"],
+    daylight: ["Daylight", "linear-gradient(135deg,#f7f7f1 55%,#315b40 55%)"],
 
-    ocean: ["Deep ocean", "linear-gradient(135deg,#101923 55%,#a9d8ee 55%)"],
+    ocean: ["Deep ocean", "linear-gradient(135deg,#0c1725 55%,#b4e4fd 55%)"],
 
-    forest: ["Evergreen", "linear-gradient(135deg,#102019 55%,#cfdeb1 55%)"],
+    violet: ["Twilight", "linear-gradient(135deg,#191721 55%,#d3c2ff 55%)"],
+    forest: ["Evergreen", "linear-gradient(135deg,#0c201a 55%,#d0edaa 55%)"],
 
     photo: ["Custom photo", "url('./focus-lake.jpg') center/cover"]
 
@@ -1842,7 +2074,7 @@ function settingsView(tab = settingsTab) {
 
   const appearance = `<form id="appearance-form" class="dialog-body">
 
-    <fieldset class="field theme-options"><legend>Website theme</legend>${Object.entries(themeOptions).map(([value, [label, color]]) => `<label class="theme-option"><input type="radio" name="theme" value="${value}" ${selected === value ? "checked" : ""}><span class="theme-swatch" style="--swatch:${color}"></span><span>${label}</span></label>`).join("")}</fieldset>
+    <fieldset class="field theme-options"><legend>App theme</legend>${Object.entries(themeOptions).map(([value, [label, color]]) => `<label class="theme-option"><input type="radio" name="theme" value="${value}" ${selected === value ? "checked" : ""}><span class="theme-swatch" style="--swatch:${color}"></span><span>${label}</span></label>`).join("")}</fieldset>
 
     <label class="field">Background photo<input type="file" name="photo" accept="image/*"></label>
 
@@ -1862,18 +2094,18 @@ function settingsView(tab = settingsTab) {
 
     ${switchField("autoBreak", "Automatically start breaks")}${switchField("autoFocus", "Automatically start focus sessions")}${switchField("sound", "Play a chime when a phase ends")}${switchField("motion", "Play the background video")}
 
-    <fieldset class="field"><legend>Streak rest days (synced with your account)</legend><div class="rest-days-row">${weekdayNames.map((label, i) => `<label class="rest-day-chip"><input type="checkbox" name="restDays" value="${i}" ${restDays.has(i) ? "checked" : ""}><span>${label}</span></label>`).join("")}</div></fieldset>
+    <fieldset class="field"><legend>Streak rest days</legend><div class="rest-days-row">${weekdayNames.map((label, i) => `<label class="rest-day-chip"><input type="checkbox" name="restDays" value="${i}" ${restDays.has(i) ? "checked" : ""}><span>${label}</span></label>`).join("")}</div></fieldset>
 
     <div class="form-actions"><button type="button" class="button" data-action="notifications">Notifications</button><button type="button" class="button" data-action="export-json">Export backup</button><button class="button primary" type="submit">Save settings</button></div>
 
   </form>`;
 
   const shorts = `<div class="dialog-body"><h3>YouTube Shorts</h3><p>Keep regular YouTube videos and dismiss the Shorts player locally.</p><label class="switch"><input id="shorts-toggle" type="checkbox" ${settings.blockShorts?"checked":""}> Block YouTube Shorts</label><p class="permission-status" role="status">${settings.blockShorts?(nativeStatus.blocking?"Blocking is enabled.":"Turn on Mob in Android Accessibility settings to finish setup."):"Blocking is off."}</p><button class="button" data-action="native-blocking">Open Accessibility settings</button><small class="muted">Mob reads only the active YouTube screen to recognize Shorts. No app usage is collected or uploaded.</small></div>`;
-  const navigation = `<div class="dialog-body"><p>Arrange the bottom bar in the order that works for you. Changes stay on this device.</p><ol class="navigation-editor">${navigationOrder().map((key,i)=>`<li><span>${icon(views[key][1])} ${views[key][0]}</span><button class="icon-button small" data-action="nav-move" data-id="${key}:-1" aria-label="Move ${views[key][0]} earlier" ${i===0?"disabled":""}>${icon("chevron-left")}</button><button class="icon-button small" data-action="nav-move" data-id="${key}:1" aria-label="Move ${views[key][0]} later" ${i===navigationOrder().length-1?"disabled":""}>${icon("chevron-right")}</button></li>`).join("")}</ol><button class="button" data-action="nav-reset">Reset order</button></div>`;
+  const navigation = `<div class="dialog-body"><p>Arrange the bottom bar in the order that works for you. Sign in to sync your layout.</p><ol class="navigation-editor">${navigationOrder().map((key,i)=>`<li><span>${icon(views[key][1])} ${views[key][0]}</span><button class="icon-button small" data-action="nav-move" data-id="${key}:-1" aria-label="Move ${views[key][0]} earlier" ${i===0?"disabled":""}>${icon("chevron-left")}</button><button class="icon-button small" data-action="nav-move" data-id="${key}:1" aria-label="Move ${views[key][0]} later" ${i===navigationOrder().length-1?"disabled":""}>${icon("chevron-right")}</button></li>`).join("")}</ol><button class="button" data-action="nav-reset">Reset order</button></div>`;
   const reminder = read("usage-reminder", { at: "20:00", enabled: false });
   const usage = `<form id="usage-reminder-form" class="dialog-body"><h3>Daily desktop usage</h3><p>See how much time you’ve spent in desktop apps today. Mob must be running with foreground tracking enabled.</p><label class="switch"><input name="enabled" type="checkbox" ${reminder.enabled ? "checked" : ""}> Show a daily Windows notification</label><label class="field">Local time<input name="at" type="time" required value="${escape(reminder.at)}"></label><button class="button primary" type="submit">Save reminder</button></form>`;
   const panels = { appearance, timer: timerForm, shorts, navigation, usage };
-  return `${heading("Settings")}<section class="card settings-page">${nav}${tab === "sounds" ? soundCard() : panels[tab]}</section>`;
+  return `${heading("Settings", "", `<button class="button" data-action="account">${icon("user")} ${account ? "Profile" : "Sign in"}</button>`)}<section class="card settings-page">${nav}${tab === "sounds" ? soundCard() : panels[tab]}</section>`;
 
 }
 
@@ -1967,28 +2199,98 @@ function focusHeatmap() {
 }
 
 function openWrapped() {
-  if (!account) return;
+  if (account && (!achievementReady.tasks || !achievementReady.sessions)) {
+    toast("Your history is still loading. Try again shortly.");
+    return;
+  }
+  const owner = scope();
   const stats = wrappedFor(tasks, sessions, 2026);
-  const maximum = Math.max(1, ...stats.months);
-  const chart = stats.months.map((minutes, index) => {
-    const key = `2026-${String(index + 1).padStart(2, "0")}-01`;
-    const label = formatDay(key, { month: "short" });
-    return `<li title="${escape(label)} · ${timeUsed(minutes * 60)}" aria-label="${escape(label)}: ${timeUsed(minutes * 60)}"><span style="--total:${minutes / maximum * 100}%"></span><small>${escape(label.slice(0, 3))}</small></li>`;
-  }).join("");
-  modal("wrapped", "Your 2026 Wrapped", `<div class="dialog-body wrapped-body">
-    ${stats.sessions || stats.tasks ? `<div class="wrapped-hero"><span>Time in focus</span><strong>${timeUsed(stats.minutes * 60)}</strong></div>
-    <div class="wrapped-stats">
-      <div><strong>${stats.sessions}</strong><span>Sessions completed</span></div>
-      <div><strong>${stats.tasks}</strong><span>Tasks completed</span></div>
-      <div><strong>${stats.days}</strong><span>Days you focused</span></div>
-      <div><strong>${stats.longest}</strong><span>Longest streak in days</span></div>
-    </div>
-    ${stats.topDay ? `<p>On your biggest focus day, ${escape(formatDay(stats.topDay[0], { month: "long", day: "numeric" }))}, you logged <strong>${timeUsed(stats.topDay[1] * 60)}</strong>.</p>
-    <h3>Focus by month</h3><ul class="wrapped-chart" aria-label="Focus time by month">${chart}</ul>` : ""}`
-      : '<p>Your 2026 recap will show your completed tasks and focus sessions once you log them.</p>'}
+  const weekdays = Array(7).fill(0);
+  for (const session of sessions) {
+    if (session.day.startsWith("2026-")) weekdays[dayDate(session.day).getDay()] += session.minutes;
+  }
+  const bestWeekday = weekdays.indexOf(Math.max(...weekdays));
+  const weekdayName = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"][bestWeekday];
+  const months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
+  const max = Math.max(...stats.months);
+  const chart = stats.months.map((minutes,i) =>
+    `<li title="${months[i]} · ${minutes} min"><span style="--total:${max ? 100 * minutes / max : 0}%"></span><small>${months[i]}</small></li>`).join("");
+  const slides = [
+    ["Your 2026 in focus", stats.sessions ? timeUsed(stats.minutes * 60) : "Your year", stats.sessions ?
+      `Across ${stats.sessions} completed ${stats.sessions === 1 ? "Pomodoro" : "Pomodoros"} on ${stats.days} active ${stats.days === 1 ? "day" : "days"}.` :
+      "Finish a Pomodoro to start your focus history.", ""],
+    ["Your weekly rhythm", stats.sessions ? weekdayName : "No sessions",
+      stats.sessions ? `You focused most on ${weekdayName}s, logging ${timeUsed(weekdays[bestWeekday] * 60)} in total.` : "Your most focused weekday will appear here.",
+      stats.sessions ? `<b>${(stats.minutes / stats.sessions).toFixed(1)} min per session on average</b>` : ""],
+    ["Longest focus streak", `${stats.longest} ${stats.longest === 1 ? "day" : "days"}`,
+      stats.topDay ? `Your biggest day was ${formatDay(stats.topDay[0], {month:"long",day:"numeric"})} with ${timeUsed(stats.topDay[1] * 60)} in focus.` : "Your streak starts with a single session.", ""],
+    ["Month by month", max ? months[stats.months.indexOf(max)] : "2026",
+      max ? `${timeUsed(max * 60)} in your strongest month.` : "No focus time logged yet.",
+      `<ul class="wrapped-chart" aria-label="Focus minutes by month">${chart}</ul>`],
+    ["Things you finished", stats.tasks.toLocaleString(), `${stats.tasks === 1 ? "Task" : "Tasks"} marked complete in 2026. You also planted ${stats.sessions} ${stats.sessions === 1 ? "tree" : "trees"} in your focus garden.`, ""],
+    ["Recent Flow usage", "Flow", "Checking for a usage report…", ""]
+  ];
+  modal("wrapped","2026 Wrapped",`<div class="story">
+    <div class="story-steps">${slides.map((_,i)=>`<button aria-label="Slide ${i+1}" data-step="${i}"></button>`).join("")}</div>
+    <div class="story-page" aria-live="polite"></div>
+    <div class="story-controls"><button class="button" data-back>← Back</button><span></span><button class="button primary" data-next>Next →</button></div>
   </div>`);
+  const root = dialog.querySelector(".story");
+  let current = 0;
+  const show = index => {
+    if (index >= slides.length) return closeDialog();
+    current = Math.max(0,index);
+    const [title,number,detail,extra] = slides[current];
+    root.dataset.slide = current;
+    dialog.scrollTop = 0;
+    root.querySelector(".story-page").innerHTML = `<section><h3>${escape(title)}</h3><strong>${escape(String(number))}</strong><p>${escape(detail)}</p>${extra}</section>`;
+    root.querySelectorAll("[data-step]").forEach((el,i)=>el.setAttribute("aria-current",String(i===current)));
+    root.querySelector("[data-back]").disabled = !current;
+    root.querySelector("[data-next]").textContent = current===slides.length-1 ? "Done" : "Next →";
+    root.querySelector(".story-controls span").textContent = `${current+1} / ${slides.length}`;
+  };
+  root.onclick = e => {
+    const btn = e.target.closest("button");
+    if (btn) show(btn.hasAttribute("data-step") ? Number(btn.dataset.step) : current + (btn.hasAttribute("data-back") ? -1 : 1));
+  };
+  const keys = e => {
+    if (["ArrowLeft","ArrowRight"].includes(e.key)) {
+      e.preventDefault();show(current+(e.key==="ArrowLeft"?-1:1));
+    }
+  };
+  dialog.addEventListener("keydown",keys);
+  dialog.addEventListener("close",()=>dialog.removeEventListener("keydown",keys),{once:true});
+  let start;
+  root.ontouchstart = e => {start = e.touches[0].clientX};
+  root.ontouchend = e => {
+    const dx = e.changedTouches[0].clientX - start;
+    if (Math.abs(dx)>55) show(Math.min(slides.length-1,current+(dx<0?1:-1)));
+  };
+  show(0);
+  const usage = flow.recap(window.MobAndroid && account ? api : null);
+  usage.catch(()=>null).then(report=>{
+    if (!root.isConnected || !dialog.open || scope()!==owner) return;
+    const totals = {apps:0,sites:0};
+    for (const [stamp,kind,seconds] of report?.hours || []) {
+      if (new Date(stamp*1000).getUTCFullYear()!==2026) continue;
+      totals[["web","website"].includes(kind)?"sites":"apps"] += Number(seconds);
+    }
+    const date = ms=>new Date(ms).toLocaleDateString(undefined,{month:"short",day:"numeric",timeZone:"UTC"});
+    const range = report ? date(Math.max(report.start,Date.UTC(2026,0)))+" – "+date(Math.min(report.end-1,Date.UTC(2027,0)-1))+" UTC" : "";
+    const hasData = totals.apps || totals.sites;
+    const trackedDays = new Set((report?.hours || []).filter(([stamp,,seconds]) =>
+      seconds > 0 && new Date(stamp * 1000).getUTCFullYear() === 2026).map(([stamp])=>Math.floor(stamp/86400))).size;
+    slides[5] = hasData ? ["Flow · "+range, timeUsed(totals.apps || totals.sites),
+      `Tracked ${totals.apps ? "app" : "website"} time across ${trackedDays} ${trackedDays===1?"day":"days"} with records.` + (totals.apps && totals.sites ? " Website time can overlap." : ""),
+      totals.apps && totals.sites ? `<b>${timeUsed(totals.sites)} on websites</b>` : ""]
+      : ["Recent Flow usage","No report",report ? "No 2026 activity is available in the recent Flow report." : "Usage is unavailable. Try again when Flow is connected.",""];
+    if (hasData && report.start>=Date.UTC(2026,0) && report.end<=Date.UTC(2027,0)) {
+      const top = [...report.items].sort((a,b)=>b[2]-a[2]).slice(0,3);
+      if(top.length) slides[5][3] += '<ol class="story-list">'+top.map(([,name,seconds])=>`<li><span>${escape(name)}</span> ${timeUsed(seconds)}</li>`).join("")+'</ol>';
+    }
+    if(current===5) show(5);
+  });
 }
-
 let passwordStatus = null;
 function profileView() {
   if (!account) return `${heading("Profile")}<p class="muted">Sign in to view your profile.</p>`;
@@ -2033,7 +2335,7 @@ function profileView() {
     ${achievementView()}
     <section class="card profile-account">
       ${sectionTitle("user", "Account", escape(account.email || ""))}
-      <div class="account-actions"><button class="button" data-action="account-password">${passwordLabel}</button><button class="button" data-action="export-json">Export JSON</button><button class="button" data-action="export-tasks-csv">Tasks CSV</button>${!window.MobAndroid ? '<button class="button" data-action="export-flow-csv">Flow CSV</button>' : ""}<button class="button" data-action="signout">Log out</button><button class="button danger" data-action="delete-account">Delete account</button></div>
+      <div class="account-actions"><button class="button" data-action="account-password">${icon("user")} ${passwordLabel}</button><button class="button" data-action="export-json">${icon("notes")} Export JSON</button><button class="button" data-action="export-tasks-csv">${icon("tasks")} Tasks CSV</button>${!window.MobAndroid ? '<button class="button" data-action="export-flow-csv">Flow CSV</button>' : ""}<button class="button" data-action="signout">Log out</button><button class="button danger" data-action="delete-account">Delete account</button></div>
     </section>
   </div>`;
 }
@@ -2272,6 +2574,8 @@ function recoveryDialog() {
 
 
 function watchAccount(user, event) {
+  if(account?.uid!==user?.uid){tagFilter="";activeNote="";if(dialog.open&&dialogType==="day-tags")closeDialog();}
+  if (dialog.open && ["wrapped","note-delete"].includes(dialogType) && account?.uid !== user?.uid) closeDialog();
 
   if (account?.uid === user?.uid) {
 
@@ -2295,6 +2599,7 @@ function watchAccount(user, event) {
     save("device-preferences", { ...previous, ...devicePreferences() });
   }
   account = user;
+  if(user)startDesk();
   customAvatar = "";
   passwordStatus = null;
   if (user && api?.hasPassword) void api.hasPassword().then(value => {
@@ -2446,6 +2751,11 @@ function watchAccount(user, event) {
 
       if (account?.uid !== uid) return;
 
+      if(read("twilight:"+uid,false)){
+        localStorage.removeItem("mob:twilight:"+uid);
+        data={...data,theme:"violet"};
+        cloud(api.put(uid,"profile","settings",{theme:"violet"}));
+      }
       const previousAudio=soundSettings();
       settings = { ...defaults, ...data, ...devicePreferences(), focus: data?.focus ?? settings.focus };
       if (data?.focus != null) save("device-preferences", { ...devicePreferences(), focus: data.focus });
@@ -2581,6 +2891,7 @@ function toggleMobileMenu(open = !document.body.classList.contains("mobile-menu-
 }
 
 const actions = {
+  ...deskActions,
   "open-grove": openGrove,
   "open-wrapped": openWrapped,
   "edit-avatar": () => modal("profile-photo", "Profile photo", `<form id="profile-photo-form" class="dialog-body"><label class="field">Choose a square photo<input name="photo" type="file" accept="image/*" required></label><div class="form-actions">${customAvatar ? '<button class="button" type="button" data-action="remove-avatar">Remove photo</button>' : ""}<button class="button primary" type="submit">Save photo</button></div><p class="error" role="alert"></p></form>`),
@@ -2592,11 +2903,13 @@ const actions = {
   },
   "edit-handle": () => modal("profile-username", handle ? "Change username" : "Choose username", `<form id="profile-username-form" class="dialog-body"><label class="field">Username<input name="username" required minlength="3" maxlength="24" value="${escape(handle)}" autocomplete="username"></label><p>Use 3–24 letters, numbers, or hyphens. Your new username also changes your leaderboard name.</p><button class="button primary" type="submit">Save username</button><p class="error" role="alert"></p></form>`),
 
+  "flow-panel": key=>{flowPanel=key;render();},
+  "flow-filter": key=>{save("flow-list-filter",key);flow.draw();},
   "flow-range": key => flow.setRange(key),
   "flow-tz": () => flow.toggleTimeZone(),
   "export-json": () => {
     const { localRows } = flow.exportData();
-    const json = buildExportJson({ account, settings, tasks, sessions, flowRows: localRows, taskMeta: readAllTaskMeta(read, scope()) });
+    const json = buildExportJson({ account, settings, tasks, sessions, flowRows: localRows, notes:notebook(), dayTags:calendarTags(), taskMeta: readAllTaskMeta(read, scope()) });
     downloadText(`mob-backup-${day}.json`, json, "application/json;charset=utf-8");
     toast("Backup exported");
   },
@@ -2620,6 +2933,7 @@ const actions = {
   },
   "mobile-menu": () => toggleMobileMenu(),
   "sound-toggle": toggleFocusSound,
+  "sound-preview": () => previewSound(false),
   "task-new": key => { if (!window.MobAndroid) taskDialog("", key || (route() === "tasks" ? selectedDay : day)); },
 
   "task-edit": key => taskDialog(key),
@@ -2707,8 +3021,8 @@ const actions = {
   "settings-tab": openSettings,
   "welcome": welcome,
   "setup-finish": finishSetup,
-  "nav-move": value=>{const [key,delta]=value.split(":");const order=navigationOrder(),at=order.indexOf(key),to=at+Number(delta);if(at>=0&&to>=0&&to<order.length){[order[at],order[to]]=[order[to],order[at]];save("navigation-order",order);render();openSettings("navigation");}},
-  "nav-reset": ()=>{save("navigation-order",[]);render();openSettings("navigation");},
+  "nav-move": value=>{const [key,delta]=value.split(":");const order=navigationOrder(),at=order.indexOf(key),to=at+Number(delta);if(at>=0&&to>=0&&to<order.length){[order[at],order[to]]=[order[to],order[at]];storeLocal("navigation",order);render();openSettings("navigation");}},
+  "nav-reset": ()=>{storeLocal("navigation",[]);render();openSettings("navigation");},
 
   "sidebar": () => {
 
@@ -2730,7 +3044,7 @@ const actions = {
 
   "theater": () => {
 
-    if (document.fullscreenElement === $("#focus-stage")) { void fullScreen(); return; }
+    if (document.fullscreenElement === $("#focus-layout")) { void fullScreen(); return; }
 
     theater = !theater;
 
@@ -2741,8 +3055,7 @@ const actions = {
   "fullscreen": fullScreen,
 
   "spotify-player": () => {
-    if (document.body.classList.contains("focus-expanded")) expandedSpotifyOpen = !expandedSpotifyOpen;
-    else spotifyOpen = !spotifyOpen;
+    spotifyOpen = !spotifyOpen;
     render();
   },
 
@@ -2935,6 +3248,7 @@ document.addEventListener("change", event => {
 
   }
 
+  if (event.target.form?.id==="sound-form" && event.target.name==="preset" && (focusSound?.playing || soundBusy)) void previewSound(true);
   if (event.target.id === "shorts-toggle") {
 
     saveSettings({ blockShorts: event.target.checked });
@@ -2956,17 +3270,13 @@ document.addEventListener("submit", async event => {
 
   const values = new FormData(form);
 
+  if(form.id==="day-tags")return applyDayTags(form,values);
   if (form.id === "sound-form") {
     const preset = values.get("preset");
-    const minutes = Number(values.get("minutes"));
-    const volume = Number(values.get("volume")) / 100;
-    if (!soundPresets.some(([key]) => key === preset) || ![0, 25, 60].includes(minutes) || volume < 0 || volume > 1 || !Number.isFinite(volume)) return;
-    const previous = soundSettings();
-    if (preset !== previous.preset || minutes !== previous.minutes) focusSound?.stop();
-    else focusSound?.setVolume(volume);
-    refreshSettingsView = true;
-    saveSettings({ focusAudio: { preset, minutes, volume } });
-    toast("Sound preferences saved");
+    if (!soundPresets.some(([key])=>key===preset))return;
+    refreshSettingsView=true;
+    saveSettings({focusAudio:{preset}});
+    toast("Sound saved");
   } else if (form.id === "delete-account-form" && account) {
 
     if (values.get("confirmation") !== "DELETE") { formError(form, "Type DELETE to confirm."); return; }
@@ -2983,7 +3293,7 @@ document.addEventListener("submit", async event => {
 
     flow.forget(uid);
 
-    for (const key of ["timer:", "timer-pending:", "session-queue:", "sessions-cache:", "android-sessions:", "wilt-queue:", "wilts-cache:", "permissions:", "settings-queue:", "profile-cache:", "wallpaper-cache:", "identity-cache:", "tasks-cache:"])
+    for (const key of ["notes:", "day-tags:", "navigation:", "desk-queue:", "desk-cursor:", "desk-pull:", "desk-seeded:", "timer:", "timer-pending:", "session-queue:", "sessions-cache:", "android-sessions:", "wilt-queue:", "wilts-cache:", "permissions:", "settings-queue:", "profile-cache:", "wallpaper-cache:", "identity-cache:", "tasks-cache:"])
 
       localStorage.removeItem("mob:" + key + uid);
 
@@ -3144,6 +3454,7 @@ document.addEventListener("submit", async event => {
       if (!form.isConnected || route() !== "settings" || scope() !== owner) return;
 
       refreshSettingsView = true;
+      localStorage.removeItem("mob:twilight:"+owner);
       saveSettings(changes);
       toast("Theme applied");
 
@@ -3557,27 +3868,85 @@ installThemedControls();
 let contextMenu;
 function closeContextMenu() { contextMenu?.remove(); contextMenu = null; }
 document.addEventListener("contextmenu", event => {
-  if (event.target.closest("input, textarea, select, [contenteditable], a, video, iframe, dialog") || getSelection()?.toString()) return;
+  const target=event.target;
+  if(target.closest("input,textarea,select,[contenteditable],a,iframe,dialog") || getSelection()?.toString())return;
+  const row=target.closest(".task-row");
+  const task=row?.querySelector('[data-action="task-edit"]')?.dataset.id;
+  const date=target.closest(".calendar-day")?.dataset.id;
+  const note=target.closest(".note-row")?.dataset.id || (target.closest("#note-editor") && activeNote);
+  const usage=target.closest(".usage-list li");
+  const sound=target.closest(".sound-tile");
+  const kind=[];
+  let title="Mob";
+  const add=(symbol,label,run)=>kind.push([symbol,label,run]);
+  const go=page=>{location.hash=page};
+  if(task){
+    title=row.querySelector("strong")?.textContent;
+    add("tasks","Edit task",()=>actions["task-edit"](task));
+    add("check",row.classList.contains("completed")?"Reopen task":"Complete task",()=>actions["task-check"](task));
+    if(!row.classList.contains("completed"))add("timer","Focus on this task",()=>{setTimer({...timer,taskId:task});go("focus")});
+    add("close","Delete task…",()=>actions["task-delete-confirm"](task));
+  }else if(date){
+    title=longDay(date);
+    add("calendar","View day",()=>actions["calendar-day"](date));
+    if(!window.MobAndroid)add("plus","Add task",()=>actions["task-new"](date));
+    add("layers","Add tags",()=>{actions["calendar-day"](date);tagEditor()});
+    for(const t of calendarTags()[date]||[]) add("close","Remove "+t,()=>{actions["calendar-day"](date);actions["tag-remove"](t)});
+  }else if(note){
+    title="Notes";
+    add("notes","Open note",()=>actions["note-open"](note));
+    add("plus","New note",actions["note-new"]);
+    add("layers","Duplicate note",()=>{
+      const notes=notebook(),original=notes.find(n=>n.id===note);
+      if(!original)return;
+      const copy={...original,id:id(),title:(original.title+" (copy)").slice(0,120),updated:Date.now()};
+      if(storeLocal("notes",[copy,...notes]))actions["note-open"](copy.id);
+    });
+    add("close","Delete note…",()=>{actions["note-open"](note);actions["note-delete"]()});
+  }else if(usage?.querySelector(".usage-hide")){
+    title=usage.querySelector("strong").textContent;
+    add("shield","Set a limit",()=>usage.querySelector(".usage-set-limit").click());
+    add("close","Hide from report",()=>usage.querySelector(".usage-hide").click());
+  }else if(sound){
+    title=sound.querySelector("span").textContent;
+    add("play","Listen",()=>{sound.querySelector("input").checked=true;void previewSound(true)});
+    add("check","Set as default",()=>{sound.querySelector("input").checked=true;sound.closest("form").requestSubmit()});
+  }else if(target.closest(".focus-stage,.focus-card")){
+    title="Focus";
+    add(timer.endsAt?"pause":"play",timer.endsAt?"Pause":"Start or resume",actions["timer-toggle"]);
+    add("music",focusSound?.playing?"Pause sound":"Play sound",toggleFocusSound);
+    if(route()==="focus")add("spotify",spotifyOpen?"Hide Spotify":"Show Spotify",actions["spotify-player"]);
+    add("settings","Soundscapes",()=>openSettings("sounds"));
+  }else if(route()==="flow" && !window.MobAndroid){
+    title="Flow";
+    add("shield","Add limit",()=>{flowPanel="limits";render();document.querySelector('[data-rule-action="new"]')?.click()});
+    add("calendar","Show today",()=>{flowPanel="overview";render();flow.setRange("today")});
+    add("notes","Export usage CSV",actions["export-flow-csv"]);
+  }else{
+    if(route()==="notes")add("plus","New note",actions["note-new"]);
+    else if(!window.MobAndroid)add("plus","New task",()=>actions["task-new"]());
+    if(route()==="tasks")add("layers","Add tags",tagEditor);
+    add("timer","Go to Focus",()=>go("focus"));
+    if(route()!=="notes")add("notes","Open Notes",()=>go("notes"));
+    add("settings","Appearance",()=>openSettings("appearance"));
+  }
   event.preventDefault();
   closeContextMenu();
-  const row = event.target.closest(".task-row");
-  const task = row?.querySelector('[data-action="task-edit"]')?.dataset.id;
-  const kind = task ? [["Edit task", () => actions["task-edit"](task)], [row.classList.contains("completed") ? "Reopen task" : "Complete task", () => actions["task-check"](task)]] :
-    [["New task", () => actions["task-new"]()], ["Go to Focus", () => { location.hash = "focus"; }], ["Open Flow", () => { location.hash = "flow"; }], ["Settings", () => { location.hash = "settings"; }]];
-  contextMenu = document.createElement("div");
-  contextMenu.className = "mob-context-menu";
-  contextMenu.setAttribute("role", "menu");
-  contextMenu.setAttribute("aria-label", "Mob shortcuts");
-  for (const [label, run] of kind) {
-    const button = document.createElement("button");
-    button.type = "button"; button.role = "menuitem"; button.textContent = label;
-    button.onclick = () => { closeContextMenu(); run(); };
+  contextMenu=document.createElement("div");
+  contextMenu.className="mob-context-menu";
+  contextMenu.setAttribute("role","menu");
+  contextMenu.setAttribute("aria-label",title);
+  for(const [symbol,label,run] of kind){
+    const button=document.createElement("button");
+    button.type="button";button.role="menuitem";
+    button.innerHTML=icon(symbol)+"<span>"+escape(label)+"</span>";
+    button.onclick=()=>{closeContextMenu();run()};
     contextMenu.append(button);
   }
-  document.body.append(contextMenu);
-  contextMenu.style.left = Math.max(4, Math.min(event.clientX, innerWidth - contextMenu.offsetWidth - 4)) + "px";
-  contextMenu.style.top = Math.max(4, Math.min(event.clientY, innerHeight - contextMenu.offsetHeight - 4)) + "px";
-  contextMenu.firstElementChild.focus();
+  (document.fullscreenElement||document.body).append(contextMenu);
+  contextMenu.style.left=Math.max(6,Math.min(event.clientX,innerWidth-contextMenu.offsetWidth-6))+"px";
+  contextMenu.style.top=Math.max(6,Math.min(event.clientY,innerHeight-contextMenu.offsetHeight-6))+"px";
+  contextMenu.firstElementChild.focus({preventScroll:true});
 });
 document.addEventListener("pointerdown", event => { if (!contextMenu?.contains(event.target)) closeContextMenu(); });
 document.addEventListener("keydown", event => {
@@ -3591,8 +3960,3 @@ document.addEventListener("keydown", event => {
 });
 window.addEventListener("hashchange", closeContextMenu);
 window.addEventListener("resize", closeContextMenu);
-document.addEventListener("input", event => {
-  if (event.target.form?.id === "sound-form" && event.target.name === "volume") {
-    $("#sound-volume-value").textContent = `${event.target.value}%`;
-  }
-});

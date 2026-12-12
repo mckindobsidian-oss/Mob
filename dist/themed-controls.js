@@ -1,7 +1,7 @@
 // Native values remain the form source; popup surfaces use Mob's theme everywhere.
 export function installThemedControls(root=document) {
   let open;
-  function close() {if(open){if(open.panel.matches(':popover-open'))open.panel.hidePopover();open.panel.hidden=true;open.button.setAttribute('aria-expanded','false');open=null;}}
+  function close() {if(open){if(open.panel.hasAttribute('popover') && open.panel.matches(':popover-open'))open.panel.hidePopover();open.panel.hidden=true;open.button.setAttribute('aria-expanded','false');open=null;}}
   function popup(input,label) {
     const wrap=document.createElement('span');wrap.className='mob-picker';
     input.before(wrap);wrap.append(input);input.classList.add('mob-native-control');input.tabIndex=-1;input.setAttribute('aria-hidden','true');
@@ -9,13 +9,16 @@ export function installThemedControls(root=document) {
     const panel=document.createElement('span');panel.className='mob-picker-panel';panel.hidden=true;
     wrap.append(button,panel);
     input.addEventListener('focus',()=>button.focus());
-    if(panel.showPopover)panel.setAttribute('popover','manual');
+    const inline = !!input.closest('dialog');
+    if(panel.showPopover && !inline)panel.setAttribute('popover','manual');
     button.onclick=()=>{const show=panel.hidden;close();if(show){panel.hidden=false;button.setAttribute('aria-expanded','true');open={wrap,button,panel};
-      if(panel.showPopover){const rect=button.getBoundingClientRect();panel.style.width=Math.min(Math.max(rect.width,input.type==='date'?286:220),innerWidth-24)+'px';panel.style.left=Math.max(12,Math.min(rect.left,innerWidth-parseFloat(panel.style.width)-12))+'px';const above=innerHeight-rect.bottom<240&&rect.top>innerHeight-rect.bottom;panel.style.top=above?'auto':rect.bottom+6+'px';panel.style.bottom=above?innerHeight-rect.top+6+'px':'auto';panel.style.maxHeight=Math.max(120,(above?rect.top:innerHeight-rect.bottom)-20)+'px';panel.showPopover();}
+      if(inline) requestAnimationFrame(()=>panel.scrollIntoView({block:'nearest'}));
+      if(panel.showPopover && !inline){const rect=button.getBoundingClientRect();panel.style.width=Math.min(Math.max(rect.width,input.type==='date'?286:220),innerWidth-24)+'px';panel.style.left=Math.max(12,Math.min(rect.left,innerWidth-parseFloat(panel.style.width)-12))+'px';const above=innerHeight-rect.bottom<240&&rect.top>innerHeight-rect.bottom;panel.style.top=above?'auto':rect.bottom+6+'px';panel.style.bottom=above?innerHeight-rect.top+6+'px':'auto';panel.style.maxHeight=Math.max(120,(above?rect.top:innerHeight-rect.bottom)-20)+'px';panel.showPopover();}
       panel.querySelector('[aria-selected="true"],button,input')?.focus();}};
     return {wrap,button,panel};
   }
   function enhance(input) {
+    if(input.closest('#day-tags')) return;
     if(input.classList.contains('mob-native-control'))return;
     const label=input.getAttribute('aria-label') || input.closest('label')?.childNodes[0]?.textContent?.trim() || 'Choose an option';
     const {button,panel}=popup(input,label);

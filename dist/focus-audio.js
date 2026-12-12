@@ -1,6 +1,11 @@
 export const soundPresets = [
+  ["cafe", "Barista"],
   ["rain", "Rain outside"],
-  ["drips", "After the rain"]
+  ["drips", "After the rain"],
+  ["crickets", "Night garden"],
+  ["train", "Train ride"],
+  ["brown", "Brown noise"],
+  ["pink", "Pink noise"]
 ];
 
 export function createFocusAudio(onEnd = () => {}) {
@@ -29,9 +34,11 @@ export function createFocusAudio(onEnd = () => {}) {
 
   async function load(track) {
     if (buffers.has(track)) return buffers.get(track);
-    const response = await fetch(new URL(`./focus-${track}.ogg`, import.meta.url));
+    const prefix = ["rain","drips","cafe"].includes(track) ? "focus" : "metiq";
+    const response = await fetch(new URL(`./${prefix}-${track}.ogg`, import.meta.url));
     if (!response.ok) throw new Error("Sound is unavailable.");
     const buffer = await context.decodeAudioData(await response.arrayBuffer());
+    if (buffers.size >= 2) buffers.delete(buffers.keys().next().value);
     buffers.set(track, buffer);
     return buffer;
   }
